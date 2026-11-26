@@ -1,0 +1,571 @@
+import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { EngineStatus } from "../types/index.js";
+
+const execFileAsync = promisify(execFile);
+
+export interface EnginesReport {
+  builtin: EngineStatus;
+  ghidra: EngineStatus;
+  idaPro: EngineStatus;
+  jadx: EngineStatus;
+  rizin: EngineStatus;
+  yara: EngineStatus;
+  floss: EngineStatus;
+  diec: EngineStatus;
+  java: EngineStatus;
+  summary: {
+    total: number;
+    availableCount: number;
+    externalAvailableCount: number;
+    fallbackActive: boolean;
+  };
+}
+
+export interface GhidraBridgeOutput {
+  engine: "ghidra";
+  programName: string;
+  executableFormat: string;
+  languageId: string;
+  compilerSpec: string;
+  imageBase: string;
+  functionCount: number;
+  imports: Array<{
+    library: string;
+    name: string;
+    address: string;
+    suspicious: boolean;
+  }>;
+  suspiciousApiXrefs: Array<{
+    api: string;
+    callSite: string;
+    callerFunction: string | null;
+    callerEntry: string | null;
+  }>;
+  strings: Array<{
+    id: string;
+    text: string;
+    virtualAddress: string;
+    fileOffset: number;
+    byteLength: number;
+    dataType: string;
+    xrefFunctions: string[];
+  }>;
+  decompiledFunctions: Array<{
+    name: string;
+    entry: string;
+    cCode: string;
+    suspiciousApis: string[];
+  }>;
+}
+
+export interface GhidraInvokeOptions {
+  includeDecompile?: boolean;
+  maxDecompile?: number;
+  maxStrings?: number;
+  processor?: string;
+  timeoutMs?: number;
+}
+
+export interface ExternalCliResult {
+  available: boolean;
+  engine: string;
+  rawOutput?: string;
+  error?: string;
+}
+
+export interface YaraCliResult extends ExternalCliResult {
+  matched: boolean;
+  matches: Array<{ rule: string; target: string }>;
+}
+
+function whichCmd(cmd: string): string | undefined {
+  try {
+    const checker = process.platform === "win32" ? "where.exe" : "which";
+    const out = execFileSync(checker, [cmd], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const first = out
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    return first;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveEnvOrCmd(envVar: string, cmds: string[]): string | undefined {
+  const envVal = process.env[envVar];
+  if (envVal && fs.existsSync(envVal)) {
+    return envVal;
+  }
+  for (const cmd of cmds) {
+    const found = whichCmd(cmd);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function probeVersion(binPath: string, args: string[]): string | undefined {
+  try {
+    const out = execFileSync(binPath, args, {
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const line = out
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    return line ? line.slice(0, 80) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function findGhidraInstallDir(): string | undefined {
+  const envDir = process.env.GHIDRA_INSTALL_DIR;
+  if (envDir && fs.existsSync(envDir)) {
+    return envDir;
+  }
+
+  const headlessName =
+    process.platform === "win32" ? "analyzeHeadless.bat" : "analyzeHeadless";
+  const onPath = whichCmd(headlessName);
+  if (onPath) {
+    return path.resolve(path.dirname(onPath), "..");
+  }
+
+  const candidates =
+    process.platform === "win32"
+      ? ["C:\\ghidra", "C:\\Program Files\\ghidra", "C:\\tools\\ghidra"]
+      : ["/opt/ghidra", "/usr/local/share/ghidra", path.join(process.env.HOME ?? "", "ghidra")];
+
+  for (const base of candidates) {
+    if (!base || !fs.existsSync(base)) continue;
+    const direct = path.join(base, "support", headlessName);
+    if (fs.existsSync(direct)) return base;
+
+    try {
+      const entries = fs.readdirSync(base, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory() && entry.name.toLowerCase().includes("ghidra")) {
+          const sub = path.join(base, entry.name);
+          if (fs.existsSync(path.join(sub, "support", headlessName))) {
+            return sub;
+          }
+        }
+      }
+    } catch {
+      // ignore permission errors
+    }
+  }
+
+  return undefined;
+}
+
+export function getGhidraHeadlessPath(): string | undefined {
+  const dir = findGhidraInstallDir();
+  if (!dir) return undefined;
+  const headlessName =
+    process.platform === "win32" ? "analyzeHeadless.bat" : "analyzeHeadless";
+  const full = path.join(dir, "support", headlessName);
+  return fs.existsSync(full) ? full : undefined;
+}
+
+export function findIdaPro(): string | undefined {
+  if (process.env.IDA_DIR && fs.existsSync(process.env.IDA_DIR)) {
+    return process.env.IDA_DIR;
+  }
+  const cmds =
+    process.platform === "win32"
+      ? ["idat64.exe", "ida64.exe", "idat.exe"]
+      : ["idat64", "ida64", "idat"];
+  for (const c of cmds) {
+    const found = whichCmd(c);
+    if (found) return found;
+  }
+  if (process.platform === "win32") {
+    try {
+      const pf = "C:\\Program Files";
+      const dirs = fs.readdirSync(pf).filter((d) => d.toLowerCase().startsWith("ida"));
+      if (dirs.length > 0) {
+        return path.join(pf, dirs[0]);
+      }
+    } catch {
+      // ignore permission errors
+    }
+  }
+  return undefined;
+}
+
+export function discoverEngines(): EnginesReport {
+  const ghidraDir = findGhidraInstallDir();
+  const ghidraHeadless = getGhidraHeadlessPath();
+  const idaPath = findIdaPro();
+  const jadxPath = resolveEnvOrCmd(
+    "JADX_PATH",
+    process.platform === "win32" ? ["jadx.bat", "jadx.exe", "jadx"] : ["jadx"]
+  );
+  const rizinPath = resolveEnvOrCmd(
+    "RIZIN_PATH",
+    process.platform === "win32"
+      ? ["rizin.exe", "r2.exe", "radare2.exe"]
+      : ["rizin", "r2", "radare2"]
+  );
+  const yaraPath = resolveEnvOrCmd(
+    "YARA_PATH",
+    process.platform === "win32" ? ["yara64.exe", "yara.exe", "yara"] : ["yara"]
+  );
+  const flossPath = resolveEnvOrCmd(
+    "FLOSS_PATH",
+    process.platform === "win32" ? ["floss.exe", "floss"] : ["floss"]
+  );
+  const diecPath = resolveEnvOrCmd(
+    "DIEC_PATH",
+    process.platform === "win32" ? ["diec.exe", "diec"] : ["diec"]
+  );
+  const javaPath = whichCmd(process.platform === "win32" ? "java.exe" : "java");
+
+  const builtin: EngineStatus = {
+    name: "MAA Built-in Universal Engine",
+    available: true,
+    kind: "builtin",
+    version: "1.0.0",
+    capabilities: [
+      "pe-elf-macho-parser",
+      "strings-entropy-packer",
+      "archive-asar-pyinstaller-pyc",
+      "ioc-extraction",
+      "anti-analysis-detection",
+      "multi-layer-deobfuscation",
+      "yara-sigma-engine",
+      "mitre-attack-mapping",
+      "decompiled-code-hunting",
+      "shellcode-heuristics",
+    ],
+    notes: "Zero-dependency static malware analysis engine always active as primary or fallback.",
+  };
+
+  const ghidra: EngineStatus = {
+    name: "Ghidra Headless Decompiler",
+    available: Boolean(ghidraHeadless),
+    kind: "external",
+    path: ghidraHeadless ?? ghidraDir,
+    capabilities: ["decompile-c", "suspicious-api-xrefs", "defined-strings"],
+    notes: ghidraHeadless
+      ? "Ready (bridge/ghidra/MaaGhidraAnalyzer.java)."
+      : "Not detected. Falling back to Built-in Universal Engine. Set GHIDRA_INSTALL_DIR if installed.",
+  };
+
+  const idaPro: EngineStatus = {
+    name: "IDA Pro / Hex-Rays",
+    available: Boolean(idaPath || process.env.IDA_MCP_URL),
+    kind: "external",
+    path: idaPath ?? process.env.IDA_MCP_URL,
+    capabilities: ["hexrays-decompile", "imports-xrefs", "strings"],
+    notes:
+      idaPath || process.env.IDA_MCP_URL
+        ? "Ready (bridge/ida/maa_ida_bridge.py)."
+        : "Not detected. Optional commercial engine; Built-in Universal Engine remains active.",
+  };
+
+  const jadx: EngineStatus = {
+    name: "JADX Android Decompiler",
+    available: Boolean(jadxPath),
+    kind: "external",
+    path: jadxPath,
+    version: jadxPath ? probeVersion(jadxPath, ["--version"]) : undefined,
+    capabilities: ["apk-dex-decompile", "android-manifest"],
+    notes: jadxPath
+      ? "Ready for APK/DEX Java decompilation."
+      : "Not detected. Built-in ZIP/APK archive inspector handles static triage.",
+  };
+
+  const rizin: EngineStatus = {
+    name: "Rizin / Radare2",
+    available: Boolean(rizinPath),
+    kind: "external",
+    path: rizinPath,
+    version: rizinPath ? probeVersion(rizinPath, ["-v"]) : undefined,
+    capabilities: ["disassembly", "cfg-analysis", "binary-info"],
+    notes: rizinPath
+      ? "Ready for supplementary disassembly and binary inspection."
+      : "Not detected. Built-in PE/ELF/Mach-O parser handles static triage.",
+  };
+
+  const yara: EngineStatus = {
+    name: "YARA CLI",
+    available: Boolean(yaraPath),
+    kind: "external",
+    path: yaraPath,
+    version: yaraPath ? probeVersion(yaraPath, ["--version"]) : undefined,
+    capabilities: ["yara-rule-scan"],
+    notes: yaraPath
+      ? "Native YARA CLI available for external .yar rule scanning."
+      : "Not detected. Built-in MAA YARA rule scanner/generator remains active.",
+  };
+
+  const floss: EngineStatus = {
+    name: "FLARE FLOSS",
+    available: Boolean(flossPath),
+    kind: "external",
+    path: flossPath,
+    capabilities: ["stack-strings", "decoded-strings"],
+    notes: flossPath
+      ? "FLARE FLOSS available for advanced stack/decoded string extraction."
+      : "Not detected. Built-in ASCII/UTF-16LE/stack-string extractor remains active.",
+  };
+
+  const diec: EngineStatus = {
+    name: "Detect-It-Easy (diec)",
+    available: Boolean(diecPath),
+    kind: "external",
+    path: diecPath,
+    capabilities: ["packer-compiler-id", "entropy-scan"],
+    notes: diecPath
+      ? "Detect-It-Easy CLI available for compiler/packer fingerprinting."
+      : "Not detected. Built-in packer/entropy signature scanner remains active.",
+  };
+
+  const java: EngineStatus = {
+    name: "Java Runtime (for Ghidra/JADX)",
+    available: Boolean(javaPath),
+    kind: "external",
+    path: javaPath,
+    capabilities: ["jvm-runtime"],
+    notes: javaPath ? "Java runtime available." : "Not detected (needed only for Ghidra/JADX).",
+  };
+
+  const externals = [ghidra, idaPro, jadx, rizin, yara, floss, diec, java];
+  const externalAvailableCount = externals.filter((e) => e.available).length;
+
+  return {
+    builtin,
+    ghidra,
+    idaPro,
+    jadx,
+    rizin,
+    yara,
+    floss,
+    diec,
+    java,
+    summary: {
+      total: externals.length + 1,
+      availableCount: externalAvailableCount + 1,
+      externalAvailableCount,
+      fallbackActive: externalAvailableCount === 0,
+    },
+  };
+}
+
+export function listEngineStatuses(): EngineStatus[] {
+  const report = discoverEngines();
+  return [
+    report.builtin,
+    report.ghidra,
+    report.idaPro,
+    report.jadx,
+    report.rizin,
+    report.yara,
+    report.floss,
+    report.diec,
+    report.java,
+  ];
+}
+
+function getGhidraBridgeScriptDir(): string {
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(thisDir, "../../bridge/ghidra");
+}
+
+export async function invokeGhidraHeadless(
+  filePath: string,
+  options: GhidraInvokeOptions = {}
+): Promise<GhidraBridgeOutput> {
+  const headlessPath = getGhidraHeadlessPath();
+  if (!headlessPath) {
+    throw new Error(
+      "Ghidra analyzeHeadless not found. Install Ghidra or set GHIDRA_INSTALL_DIR; use Built-in Universal Engine otherwise."
+    );
+  }
+
+  const absTarget = path.resolve(filePath);
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "maa-ghidra-"));
+  const projectDir = path.join(tmpDir, "proj");
+  await fsp.mkdir(projectDir, { recursive: true });
+  const outJson = path.join(tmpDir, "ghidra_out.json");
+  const scriptDir = getGhidraBridgeScriptDir();
+
+  const args: string[] = [
+    projectDir,
+    "maa_project",
+    "-import",
+    absTarget,
+    "-overwrite",
+    "-deleteProject",
+    "-scriptPath",
+    scriptDir,
+    "-postScript",
+    "MaaGhidraAnalyzer.java",
+    outJson,
+    options.includeDecompile === false ? "false" : "true",
+    String(options.maxDecompile ?? 30),
+    String(options.maxStrings ?? 500),
+  ];
+
+  if (options.processor) {
+    args.push("-processor", options.processor);
+  }
+
+  try {
+    if (process.platform === "win32") {
+      await execFileAsync("cmd.exe", ["/c", headlessPath, ...args], {
+        timeout: options.timeoutMs ?? 180_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    } else {
+      await execFileAsync(headlessPath, args, {
+        timeout: options.timeoutMs ?? 180_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    }
+
+    const raw = await fsp.readFile(outJson, "utf8");
+    return JSON.parse(raw) as GhidraBridgeOutput;
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+export async function invokeRizin(
+  filePath: string,
+  commands: string[] = ["aa", "iI", "ii", "iz~.."],
+  timeoutMs = 30_000
+): Promise<ExternalCliResult> {
+  const status = discoverEngines().rizin;
+  if (!status.available || !status.path) {
+    return {
+      available: false,
+      engine: "rizin",
+      error: "Rizin/radare2 not detected on PATH or RIZIN_PATH; use Built-in Universal Engine.",
+    };
+  }
+
+  const absTarget = path.resolve(filePath);
+  const joined = commands.join(";");
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      status.path,
+      ["-q", "-c", joined, absTarget],
+      { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
+    );
+    return {
+      available: true,
+      engine: "rizin",
+      rawOutput: stdout || stderr,
+    };
+  } catch (err) {
+    return {
+      available: true,
+      engine: "rizin",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function invokeYaraCli(
+  rulePath: string,
+  targetPath: string,
+  options: { recursive?: boolean; timeoutMs?: number } = {}
+): Promise<YaraCliResult> {
+  const status = discoverEngines().yara;
+  if (!status.available || !status.path) {
+    return {
+      available: false,
+      engine: "yara",
+      matched: false,
+      matches: [],
+      error: "YARA CLI not detected on PATH or YARA_PATH; use Built-in YARA scanner.",
+    };
+  }
+
+  const args: string[] = [];
+  if (options.recursive) args.push("-r");
+  args.push(path.resolve(rulePath), path.resolve(targetPath));
+
+  try {
+    const { stdout } = await execFileAsync(status.path, args, {
+      timeout: options.timeoutMs ?? 30_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const matches = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const spaceIdx = line.indexOf(" ");
+        if (spaceIdx === -1) return { rule: line, target: targetPath };
+        return {
+          rule: line.slice(0, spaceIdx),
+          target: line.slice(spaceIdx + 1).trim(),
+        };
+      });
+
+    return {
+      available: true,
+      engine: "yara",
+      matched: matches.length > 0,
+      matches,
+      rawOutput: stdout,
+    };
+  } catch (err) {
+    return {
+      available: true,
+      engine: "yara",
+      matched: false,
+      matches: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function invokeDiec(
+  filePath: string,
+  timeoutMs = 20_000
+): Promise<ExternalCliResult> {
+  const status = discoverEngines().diec;
+  if (!status.available || !status.path) {
+    return {
+      available: false,
+      engine: "diec",
+      error: "Detect-It-Easy (diec) not detected on PATH or DIEC_PATH; use Built-in packer detector.",
+    };
+  }
+
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      status.path,
+      ["-j", path.resolve(filePath)],
+      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }
+    );
+    return {
+      available: true,
+      engine: "diec",
+      rawOutput: stdout || stderr,
+    };
+  } catch (err) {
+    return {
+      available: true,
+      engine: "diec",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

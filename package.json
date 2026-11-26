@@ -1,0 +1,57 @@
+{
+  "name": "malware-analysis-anything",
+  "version": "1.0.0",
+  "description": "Autonomous malware analysis, static triage, IOC/MITRE/YARA/Sigma hunting, multi-layer deobfuscation, and reverse-engineered code auditing. One CLI & MCP server.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "maa": "dist/cli/index.js",
+    "malware-analysis-anything": "dist/cli/index.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "bridge",
+    "skills",
+    "README.md",
+    "LICENSE",
+    "mcp.json",
+    "server.json"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -w -p tsconfig.json",
+    "pretest": "npm run build && tsc -p tsconfig.test.json",
+    "test": "node --test dist/tests/*.test.js",
+    "start:mcp": "node dist/mcp/server.js"
+  },
+  "keywords": [
+    "malware-analysis-anything",
+    "malware-analysis",
+    "reverse-engineering",
+    "threat-hunting",
+    "yara",
+    "sigma",
+    "mitre-attack",
+    "ioc-extraction",
+    "deobfuscation",
+    "static-analysis",
+    "pe-parser",
+    "elf-parser",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

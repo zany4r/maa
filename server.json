@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "malware-analysis-anything",
+  "description": "Autonomous malware analysis, static binary/archive triage, IOC/MITRE/YARA/Sigma hunting, multi-layer deobfuscation, and reverse-engineered code auditing.",
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "malware-analysis-anything",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

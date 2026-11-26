@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "malware-analysis-anything": {
+      "command": "node",
+      "args": ["dist/mcp/server.js"]
+    }
+  }
+}

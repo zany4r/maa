@@ -1,0 +1,7 @@
+{
+  "name": "malware-analysis-anything",
+  "version": "1.0.0",
+  "description": "Autonomous static-first malware analysis, triage, IOC extraction, YARA/Sigma generation, multi-layer deobfuscation, and reverse-engineered code hunting MCP server and CLI.",
+  "skills": ["./skills/malware-analysis-anything"],
+  "mcpServers": "./mcp.json"
+}
