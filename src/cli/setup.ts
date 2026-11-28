@@ -1,9 +1,17 @@
+import { execFile } from "node:child_process";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { discoverReBackends } from "../bridges/engineManager.js";
+import { getIdaUserPluginsDirs } from "../bridges/idaBridge.js";
+import { findRizinExecutable } from "../bridges/rizinBridge.js";
+import type { EnginesDiscoveryResult } from "../types/index.js";
+
+const execFileAsync = promisify(execFile);
 
 export type McpClientId =
   | "claude-desktop"
@@ -28,6 +36,8 @@ export interface SetupOptions {
   dryRun: boolean;
   local: boolean;
   json: boolean;
+  idaPlugin?: boolean;
+  installDecompiler?: boolean;
 }
 
 export interface ClientSetupPlan {
@@ -60,9 +70,48 @@ export interface SetupReport {
   applied: boolean;
   aborted: boolean;
   clients: ClientSetupPlan[];
+  engines?: EnginesDiscoveryResult;
+}
+
+export interface IdaPluginSetupReport {
+  mode: "ida-plugin";
+  sourcePath: string;
+  targetDir: string;
+  targetPath: string;
+  backupPath?: string;
+  status: "install" | "update" | "unchanged";
+  dryRun: boolean;
+  applied: boolean;
+  aborted: boolean;
+}
+
+export interface DecompilerInstallReport {
+  mode: "install-decompiler";
+  engine: "rizin";
+  releaseTag: string;
+  assetName: string;
+  downloadUrl: string;
+  installDir: string;
+  executablePath?: string;
+  rizinVersion?: string;
+  pdgAvailable: boolean;
+  dryRun: boolean;
+  applied: boolean;
+  aborted: boolean;
+}
+
+export interface CliColors {
+  reset: string;
+  bold: string;
+  dim: string;
+  red: string;
+  green: string;
+  yellow: string;
+  cyan: string;
 }
 
 const SERVER_NAME = "malware-analysis-anything";
+const RIZIN_RELEASES_API = "https://api.github.com/repos/rizinorg/rizin/releases/latest";
 
 const CLIENT_ALIASES: Record<string, McpClientId> = {
   "claude-desktop": "claude-desktop",
@@ -97,6 +146,26 @@ function commandExistsOnPath(cmd: string): boolean {
     }
   }
   return false;
+}
+
+async function confirmAction(promptText: string, yes: boolean): Promise<boolean> {
+  if (yes) return true;
+  if (!process.stdin.isTTY) {
+    throw new Error(
+      "Non-interactive terminal detected. Pass --yes (-y) to apply changes or --dry-run to preview."
+    );
+  }
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  try {
+    const answer = await rl.question(`${promptText} [y/N] `);
+    const normalized = answer.trim().toLowerCase();
+    return normalized === "y" || normalized === "yes";
+  } finally {
+    rl.close();
+  }
 }
 
 export function getKnownClients(): McpClientSpec[] {
@@ -182,7 +251,8 @@ export function getKnownClients(): McpClientSpec[] {
       serversKey: "servers",
       includeTypeStdio: true,
       detected:
-        fsSync.existsSync(vscodePath) || fsSync.existsSync(path.dirname(vscodePath)),
+        fsSync.existsSync(vscodePath) ||
+        fsSync.existsSync(path.dirname(vscodePath)),
     },
   ];
 }
@@ -206,7 +276,6 @@ function computeLineDiff(beforeText: string, afterText: string): DiffLine[] {
   const beforeLines = beforeText === "" ? [] : beforeText.replace(/\r\n/g, "\n").split("\n");
   const afterLines = afterText === "" ? [] : afterText.replace(/\r\n/g, "\n").split("\n");
 
-  // Trim trailing empty element from final newline for cleaner diff
   if (beforeLines.length > 0 && beforeLines[beforeLines.length - 1] === "") {
     beforeLines.pop();
   }
@@ -251,7 +320,6 @@ function computeLineDiff(beforeText: string, afterText: string): DiffLine[] {
     raw.push({ type: "add", text: afterLines[j++] });
   }
 
-  // Keep only hunks with 2 lines of context around changes
   const contextRadius = 2;
   const keep = new Array<boolean>(raw.length).fill(false);
   for (let idx = 0; idx < raw.length; idx++) {
@@ -411,19 +479,436 @@ async function planClientSetup(
   };
 }
 
-export async function runSetup(
+function findIdaPluginCandidateDirs(): string[] {
+  const dirs = [...getIdaUserPluginsDirs()];
+  if (process.env.IDA_DIR) {
+    dirs.push(path.join(process.env.IDA_DIR, "plugins"));
+  }
+  if (process.platform === "win32") {
+    const roots = [
+      process.env["ProgramFiles"] ?? "C:\\Program Files",
+      process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
+    ];
+    for (const root of roots) {
+      if (!root || !fsSync.existsSync(root)) continue;
+      try {
+        for (const entry of fsSync.readdirSync(root, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.toLowerCase().startsWith("ida")) {
+            dirs.push(path.join(root, entry.name, "plugins"));
+          }
+        }
+      } catch {
+        // ignore permission errors
+      }
+    }
+  } else if (process.platform === "darwin") {
+    for (const root of ["/Applications", path.join(os.homedir(), "Applications")]) {
+      if (!fsSync.existsSync(root)) continue;
+      try {
+        for (const entry of fsSync.readdirSync(root, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.toLowerCase().includes("ida")) {
+            dirs.push(path.join(root, entry.name, "Contents", "MacOS", "plugins"));
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } else {
+    for (const root of ["/opt", os.homedir()]) {
+      if (!fsSync.existsSync(root)) continue;
+      try {
+        for (const entry of fsSync.readdirSync(root, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.toLowerCase().startsWith("ida")) {
+            dirs.push(path.join(root, entry.name, "plugins"));
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return Array.from(new Set(dirs));
+}
+
+export async function runIdaPluginSetup(
   opts: SetupOptions,
-  colors: {
-    reset: string;
-    bold: string;
-    dim: string;
-    red: string;
-    green: string;
-    yellow: string;
-    cyan: string;
-  },
+  colors: CliColors,
   printBannerFn: () => void
 ): Promise<void> {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const sourcePath = path.resolve(here, "..", "..", "bridge", "ida", "maa_ida_live.py");
+  if (!fsSync.existsSync(sourcePath)) {
+    throw new Error(`IDA Live plugin source not found at ${sourcePath}`);
+  }
+
+  const userPluginsDirs = getIdaUserPluginsDirs();
+  const candidateDirs = findIdaPluginCandidateDirs();
+  const existingUserDir = userPluginsDirs.find(
+    (d) => fsSync.existsSync(d) || fsSync.existsSync(path.dirname(d))
+  );
+  const existingAnyDir = candidateDirs.find((d) => fsSync.existsSync(d));
+  const targetDir = existingUserDir ?? userPluginsDirs[0] ?? existingAnyDir;
+  const targetPath = path.join(targetDir, "maa_ida_live.py");
+
+  const sourceBytes = await fs.readFile(sourcePath);
+  let status: IdaPluginSetupReport["status"] = "install";
+  if (fsSync.existsSync(targetPath)) {
+    const existingBytes = await fs.readFile(targetPath);
+    status = Buffer.compare(sourceBytes, existingBytes) === 0 ? "unchanged" : "update";
+  }
+
+  const report: IdaPluginSetupReport = {
+    mode: "ida-plugin",
+    sourcePath,
+    targetDir,
+    targetPath,
+    status,
+    dryRun: opts.dryRun,
+    applied: false,
+    aborted: false,
+  };
+
+  if (!opts.json) {
+    printBannerFn();
+    console.log(`${colors.bold}IDA Pro Live Plugin Setup${colors.reset}`);
+    console.log(`${colors.dim}Source:${colors.reset} ${sourcePath}`);
+    console.log(`${colors.dim}Target:${colors.reset} ${targetPath}\n`);
+  }
+
+  if (status === "unchanged" || opts.dryRun) {
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else if (status === "unchanged") {
+      console.log(`${colors.green}[OK]${colors.reset} maa_ida_live.py is already installed and up to date.`);
+    } else {
+      console.log(`${colors.cyan}[${status.toUpperCase()}]${colors.reset} Would copy maa_ida_live.py -> ${targetPath}`);
+      console.log(`${colors.dim}Dry run complete. No files were modified.${colors.reset}`);
+    }
+    return;
+  }
+
+  const ok = await confirmAction(`Install maa_ida_live.py to ${targetPath}?`, opts.yes);
+  if (!ok) {
+    report.aborted = true;
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(`${colors.yellow}Aborted. No files were modified.${colors.reset}`);
+    }
+    return;
+  }
+
+  await fs.mkdir(targetDir, { recursive: true });
+  if (status === "update" && fsSync.existsSync(targetPath)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const backupPath = `${targetPath}.bak.${stamp}`;
+    await fs.copyFile(targetPath, backupPath);
+    report.backupPath = backupPath;
+  }
+  await fs.copyFile(sourcePath, targetPath);
+  report.applied = true;
+
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+
+  console.log(`${colors.green}✓${colors.reset} Installed ${colors.bold}maa_ida_live.py${colors.reset} -> ${targetPath}`);
+  if (report.backupPath) {
+    console.log(`  ${colors.dim}Backup saved: ${report.backupPath}${colors.reset}`);
+  }
+  console.log(`\n${colors.dim}Restart IDA Pro (or open a binary in IDA) to start the loopback JSON-RPC bridge on 127.0.0.1:18473.${colors.reset}`);
+}
+
+interface GithubAsset {
+  name: string;
+  browser_download_url: string;
+  size?: number;
+}
+
+interface GithubRelease {
+  tag_name: string;
+  assets: GithubAsset[];
+}
+
+export function selectRizinReleaseAsset(
+  assets: GithubAsset[],
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch
+): GithubAsset | undefined {
+  const isIgnored = (name: string): boolean => {
+    const n = name.toLowerCase();
+    return (
+      n.endsWith(".sha256") ||
+      n.endsWith(".sig") ||
+      n.endsWith(".asc") ||
+      n.endsWith(".pdb") ||
+      n.includes("src") ||
+      n.includes("source")
+    );
+  };
+
+  const candidates = assets.filter((a) => !isIgnored(a.name));
+
+  if (platform === "win32") {
+    const zips = candidates.filter((a) => a.name.toLowerCase().endsWith(".zip"));
+    if (arch === "arm64") {
+      return (
+        zips.find((a) => /win.*(arm64|aarch64)/i.test(a.name)) ??
+        zips.find((a) => /win/i.test(a.name))
+      );
+    }
+    return (
+      zips.find((a) => /(win64|win-x64|windows.*x86_64|x86_64.*msvc|win.*64)/i.test(a.name)) ??
+      zips.find((a) => /win/i.test(a.name))
+    );
+  }
+
+  if (platform === "darwin") {
+    const archives = candidates.filter((a) => /\.(tar\.xz|tar\.gz|tgz|zip)$/i.test(a.name));
+    if (arch === "arm64") {
+      return (
+        archives.find((a) => /(darwin|macos|osx).*(arm64|aarch64)/i.test(a.name)) ??
+        archives.find((a) => /(darwin|macos|osx)/i.test(a.name))
+      );
+    }
+    return (
+      archives.find((a) => /(darwin|macos|osx).*(x86_64|x64|amd64)/i.test(a.name)) ??
+      archives.find((a) => /(darwin|macos|osx)/i.test(a.name))
+    );
+  }
+
+  // Linux / Unix
+  const linuxArchives = candidates.filter((a) => /\.(tar\.xz|tar\.gz|tgz|zip)$/i.test(a.name));
+  if (arch === "arm64") {
+    return (
+      linuxArchives.find((a) => /linux.*(arm64|aarch64)/i.test(a.name)) ??
+      linuxArchives.find((a) => /linux/i.test(a.name))
+    );
+  }
+  return (
+    linuxArchives.find((a) => /linux.*(x86_64|amd64|x64)/i.test(a.name)) ??
+    linuxArchives.find((a) => /linux/i.test(a.name))
+  );
+}
+
+async function extractRizinArchive(archivePath: string, destDir: string): Promise<void> {
+  const lower = archivePath.toLowerCase();
+  if (process.platform === "win32" && lower.endsWith(".zip")) {
+    await execFileAsync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Expand-Archive",
+        "-Path",
+        archivePath,
+        "-DestinationPath",
+        destDir,
+        "-Force",
+      ],
+      { timeout: 120_000 }
+    );
+    return;
+  }
+
+  if (lower.endsWith(".zip")) {
+    await execFileAsync("unzip", ["-o", archivePath, "-d", destDir], { timeout: 120_000 });
+    return;
+  }
+
+  await execFileAsync("tar", ["-xf", archivePath, "-C", destDir], { timeout: 120_000 });
+}
+
+async function verifyRizinAndPdg(rizinExe: string): Promise<{ version?: string; pdgAvailable: boolean }> {
+  let version: string | undefined;
+  try {
+    const { stdout } = await execFileAsync(rizinExe, ["-v"], { timeout: 10_000 });
+    version = stdout.split(/\r?\n/)[0]?.trim() || undefined;
+  } catch {
+    // ignore
+  }
+
+  let pdgAvailable = false;
+  try {
+    const { stdout, stderr } = await execFileAsync(rizinExe, ["-q", "-c", "pdg?", "-"], {
+      timeout: 15_000,
+    });
+    const combined = `${stdout}\n${stderr}`.toLowerCase();
+    pdgAvailable = combined.includes("pdg") && !combined.includes("invalid command");
+  } catch {
+    pdgAvailable = false;
+  }
+
+  return { version, pdgAvailable };
+}
+
+export async function runDecompilerInstall(
+  opts: SetupOptions,
+  colors: CliColors,
+  printBannerFn: () => void
+): Promise<void> {
+  const installDir = path.join(os.homedir(), ".maa", "engines", "rizin");
+
+  const res = await fetch(RIZIN_RELEASES_API, {
+    headers: {
+      "User-Agent": "malware-analysis-anything",
+      Accept: "application/vnd.github+json",
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to query Rizin GitHub releases: HTTP ${res.status} ${res.statusText}`);
+  }
+  const release = (await res.json()) as GithubRelease;
+  const asset = selectRizinReleaseAsset(release.assets ?? []);
+  if (!asset) {
+    throw new Error(
+      `No compatible portable Rizin release asset found for ${process.platform}/${process.arch} in ${release.tag_name}.`
+    );
+  }
+
+  const report: DecompilerInstallReport = {
+    mode: "install-decompiler",
+    engine: "rizin",
+    releaseTag: release.tag_name,
+    assetName: asset.name,
+    downloadUrl: asset.browser_download_url,
+    installDir,
+    pdgAvailable: false,
+    dryRun: opts.dryRun,
+    applied: false,
+    aborted: false,
+  };
+
+  if (!opts.json) {
+    printBannerFn();
+    console.log(`${colors.bold}Portable Decompiler Installer (Rizin + rz-ghidra)${colors.reset}`);
+    console.log(`${colors.dim}Release:${colors.reset}  ${release.tag_name}`);
+    console.log(`${colors.dim}Asset:${colors.reset}    ${asset.name}`);
+    console.log(`${colors.dim}Target:${colors.reset}   ${installDir}\n`);
+  }
+
+  if (opts.dryRun) {
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(`${colors.dim}Dry run complete. No files were downloaded or extracted.${colors.reset}`);
+    }
+    return;
+  }
+
+  const ok = await confirmAction(
+    `Download and install portable Rizin (${release.tag_name}) into ${installDir}?`,
+    opts.yes
+  );
+  if (!ok) {
+    report.aborted = true;
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(`${colors.yellow}Aborted.${colors.reset}`);
+    }
+    return;
+  }
+
+  if (!opts.json) {
+    console.log(`${colors.cyan}Downloading ${asset.name}...${colors.reset}`);
+  }
+
+  const dlRes = await fetch(asset.browser_download_url, {
+    headers: { "User-Agent": "malware-analysis-anything" },
+  });
+  if (!dlRes.ok) {
+    throw new Error(`Failed to download ${asset.name}: HTTP ${dlRes.status} ${dlRes.statusText}`);
+  }
+  const arrayBuf = await dlRes.arrayBuffer();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "maa-rizin-"));
+  const archivePath = path.join(tmpDir, asset.name);
+
+  try {
+    await fs.writeFile(archivePath, Buffer.from(arrayBuf));
+    await fs.mkdir(installDir, { recursive: true });
+    if (!opts.json) {
+      console.log(`${colors.cyan}Extracting to ${installDir}...${colors.reset}`);
+    }
+    await extractRizinArchive(archivePath, installDir);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  const rizinExe = findRizinExecutable();
+  if (!rizinExe) {
+    throw new Error(
+      `Extraction completed, but rizin executable was not found under ${installDir}.`
+    );
+  }
+
+  const verification = await verifyRizinAndPdg(rizinExe);
+  report.executablePath = rizinExe;
+  report.rizinVersion = verification.version;
+  report.pdgAvailable = verification.pdgAvailable;
+  report.applied = true;
+
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+
+  console.log(`${colors.green}✓${colors.reset} Installed Rizin: ${colors.cyan}${rizinExe}${colors.reset}`);
+  if (verification.version) {
+    console.log(`  ${colors.dim}rizin -v:${colors.reset} ${verification.version}`);
+  }
+  console.log(
+    `  ${colors.dim}rz-ghidra (pdg):${colors.reset} ${
+      verification.pdgAvailable
+        ? `${colors.green}available${colors.reset}`
+        : `${colors.yellow}not detected (disassembly fallback still active)${colors.reset}`
+    }`
+  );
+}
+
+function printEngineReadinessSummary(
+  engines: EnginesDiscoveryResult,
+  colors: CliColors
+): void {
+  console.log(`\n${colors.bold}RE Engine Readiness Summary:${colors.reset}`);
+  for (const backend of engines.backends) {
+    const badge = backend.ready
+      ? `${colors.green}[READY]${colors.reset}`
+      : backend.available
+        ? `${colors.yellow}[INSTALLED]${colors.reset}`
+        : `${colors.dim}[MISSING]${colors.reset}`;
+    const ver = backend.version ? ` ${colors.dim}(${backend.version})${colors.reset}` : "";
+    console.log(`  ${badge} ${colors.bold}${backend.name}${colors.reset}${ver}`);
+    if (backend.notes) {
+      console.log(`    ${colors.dim}${backend.notes}${colors.reset}`);
+    }
+    if (!backend.ready && backend.installHint) {
+      console.log(`    ${colors.yellow}Hint:${colors.reset} ${backend.installHint}`);
+    }
+  }
+  console.log(
+    `\n${colors.dim}Primary Backend: ${engines.primaryBackend ?? "none"} | Ready: ${engines.summary.readyCount}/${engines.summary.total}${colors.reset}`
+  );
+}
+
+export async function runSetup(
+  opts: SetupOptions,
+  colors: CliColors,
+  printBannerFn: () => void
+): Promise<void> {
+  if (opts.idaPlugin) {
+    await runIdaPluginSetup(opts, colors, printBannerFn);
+    return;
+  }
+
+  if (opts.installDecompiler) {
+    await runDecompilerInstall(opts, colors, printBannerFn);
+    return;
+  }
+
   const allClients = getKnownClients();
   const targets = selectClients(allClients, opts.client);
   const baseEntry = resolveServerCommand(opts.local);
@@ -434,6 +919,7 @@ export async function runSetup(
   }
 
   const actionable = plans.filter((p) => p.status === "create" || p.status === "update");
+  const engines = await discoverReBackends();
 
   const report: SetupReport = {
     serverName: SERVER_NAME,
@@ -442,6 +928,7 @@ export async function runSetup(
     applied: false,
     aborted: false,
     clients: plans,
+    engines,
   };
 
   if (!opts.json) {
@@ -456,82 +943,70 @@ export async function runSetup(
       console.log(
         `${colors.dim}Tip: Pass --client <name> (e.g. claude-desktop, claude-code, cursor, antigravity, windsurf, vscode) to configure one explicitly.${colors.reset}`
       );
-      return;
-    }
+    } else {
+      for (const plan of plans) {
+        const badge =
+          plan.status === "create"
+            ? `${colors.green}[NEW]${colors.reset}`
+            : plan.status === "update"
+              ? `${colors.cyan}[UPDATE]${colors.reset}`
+              : plan.status === "unchanged"
+                ? `${colors.dim}[OK]${colors.reset}`
+                : `${colors.red}[ERROR]${colors.reset}`;
 
-    for (const plan of plans) {
-      const badge =
-        plan.status === "create"
-          ? `${colors.green}[NEW]${colors.reset}`
-          : plan.status === "update"
-            ? `${colors.cyan}[UPDATE]${colors.reset}`
-            : plan.status === "unchanged"
-              ? `${colors.dim}[OK]${colors.reset}`
-              : `${colors.red}[ERROR]${colors.reset}`;
+        console.log(`${badge} ${colors.bold}${plan.name}${colors.reset} ${colors.dim}(${plan.configPath})${colors.reset}`);
 
-      console.log(`${badge} ${colors.bold}${plan.name}${colors.reset} ${colors.dim}(${plan.configPath})${colors.reset}`);
-
-      if (plan.status === "error") {
-        console.log(`  ${colors.red}${plan.error}${colors.reset}\n`);
-        continue;
-      }
-
-      if (plan.status === "unchanged") {
-        console.log(`  ${colors.dim}Already configured.${colors.reset}\n`);
-        continue;
-      }
-
-      for (const line of plan.diffLines) {
-        if (line.type === "header") {
-          console.log(`  ${colors.dim}${line.text}${colors.reset}`);
-        } else if (line.type === "add") {
-          console.log(`  ${colors.green}+ ${line.text}${colors.reset}`);
-        } else if (line.type === "remove") {
-          console.log(`  ${colors.red}- ${line.text}${colors.reset}`);
-        } else {
-          console.log(`  ${colors.dim}  ${line.text}${colors.reset}`);
+        if (plan.status === "error") {
+          console.log(`  ${colors.red}${plan.error}${colors.reset}\n`);
+          continue;
         }
+
+        if (plan.status === "unchanged") {
+          console.log(`  ${colors.dim}Already configured.${colors.reset}\n`);
+          continue;
+        }
+
+        for (const line of plan.diffLines) {
+          if (line.type === "header") {
+            console.log(`  ${colors.dim}${line.text}${colors.reset}`);
+          } else if (line.type === "add") {
+            console.log(`  ${colors.green}+ ${line.text}${colors.reset}`);
+          } else if (line.type === "remove") {
+            console.log(`  ${colors.red}- ${line.text}${colors.reset}`);
+          } else {
+            console.log(`  ${colors.dim}  ${line.text}${colors.reset}`);
+          }
+        }
+        console.log();
       }
-      console.log();
     }
   }
 
   if (opts.dryRun || actionable.length === 0) {
     if (opts.json) {
       console.log(JSON.stringify(report, null, 2));
-    } else if (opts.dryRun && actionable.length > 0) {
-      console.log(`${colors.dim}Dry run complete. No files were modified.${colors.reset}`);
+    } else {
+      if (opts.dryRun && actionable.length > 0) {
+        console.log(`${colors.dim}Dry run complete. No files were modified.${colors.reset}`);
+      }
+      printEngineReadinessSummary(engines, colors);
     }
     return;
   }
 
-  if (!opts.yes) {
-    if (!process.stdin.isTTY) {
-      throw new Error(
-        "Non-interactive terminal detected. Pass --yes (-y) to apply changes or --dry-run to preview."
-      );
+  const confirmed = await confirmAction(
+    `Apply changes to ${actionable.length} client config(s)?`,
+    opts.yes
+  );
+  if (!confirmed) {
+    report.aborted = true;
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(`${colors.yellow}Aborted. No files were modified.${colors.reset}`);
+      printEngineReadinessSummary(engines, colors);
     }
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-    });
-    try {
-      const answer = await rl.question(
-        `Apply changes to ${actionable.length} client config(s)? [y/N] `
-      );
-      const normalized = answer.trim().toLowerCase();
-      if (normalized !== "y" && normalized !== "yes") {
-        report.aborted = true;
-        if (opts.json) {
-          console.log(JSON.stringify(report, null, 2));
-        } else {
-          console.log(`${colors.yellow}Aborted. No files were modified.${colors.reset}`);
-        }
-        return;
-      }
-    } finally {
-      rl.close();
-    }
+    return;
   }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -561,4 +1036,5 @@ export async function runSetup(
     console.log(`  ${colors.green}✓${colors.reset} ${plan.name}${bakNote}`);
   }
   console.log(`\n${colors.dim}Restart your MCP client(s) to load '${SERVER_NAME}'.${colors.reset}`);
+  printEngineReadinessSummary(engines, colors);
 }

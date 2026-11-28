@@ -5,12 +5,27 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { EngineStatus, ReaInvokeOptions, ReaProviderStatus } from "../types/index.js";
+import {
+  EnginesDiscoveryResult,
+  EngineStatus,
+  ReBackendId,
+  ReBackendStatus,
+  ReaInvokeOptions,
+  ReaProviderStatus,
+  ReSessionOptions,
+} from "../types/index.js";
+import {
+  findIdaHeadlessExecutable,
+  isIdaLivePluginInstalled,
+  pingIdaLive,
+} from "./idaBridge.js";
+import { findJadxExecutable } from "./jadxBridge.js";
 import {
   checkReaStatus,
   isSupportedReaNodeVersion,
   resolveReaCommand,
 } from "./reaBridge.js";
+import { findRizinExecutable } from "./rizinBridge.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -151,10 +166,30 @@ export function findGhidraInstallDir(): string | undefined {
     return path.resolve(path.dirname(onPath), "..");
   }
 
+  const home = os.homedir();
   const candidates =
     process.platform === "win32"
-      ? ["C:\\ghidra", "C:\\Program Files\\ghidra", "C:\\tools\\ghidra"]
-      : ["/opt/ghidra", "/usr/local/share/ghidra", path.join(process.env.HOME ?? "", "ghidra")];
+      ? [
+          "C:\\ghidra",
+          "C:\\",
+          "C:\\Program Files\\ghidra",
+          "C:\\Program Files",
+          "C:\\tools\\ghidra",
+          "C:\\tools",
+          path.join(home, "Downloads"),
+          path.join(home, ".maa", "engines", "ghidra"),
+          path.join(home, ".maa", "engines"),
+        ]
+      : [
+          "/opt/ghidra",
+          "/opt",
+          "/usr/local/share/ghidra",
+          "/usr/local/share",
+          path.join(home, "ghidra"),
+          path.join(home, "Downloads"),
+          path.join(home, ".maa", "engines", "ghidra"),
+          path.join(home, ".maa", "engines"),
+        ];
 
   for (const base of candidates) {
     if (!base || !fs.existsSync(base)) continue;
@@ -218,16 +253,8 @@ export function discoverEngines(): EnginesReport {
   const ghidraDir = findGhidraInstallDir();
   const ghidraHeadless = getGhidraHeadlessPath();
   const idaPath = findIdaPro();
-  const jadxPath = resolveEnvOrCmd(
-    "JADX_PATH",
-    process.platform === "win32" ? ["jadx.bat", "jadx.exe", "jadx"] : ["jadx"]
-  );
-  const rizinPath = resolveEnvOrCmd(
-    "RIZIN_PATH",
-    process.platform === "win32"
-      ? ["rizin.exe", "r2.exe", "radare2.exe"]
-      : ["rizin", "r2", "radare2"]
-  );
+  const jadxPath = findJadxExecutable();
+  const rizinPath = findRizinExecutable();
   const yaraPath = resolveEnvOrCmd(
     "YARA_PATH",
     process.platform === "win32" ? ["yara64.exe", "yara.exe", "yara"] : ["yara"]
@@ -707,4 +734,154 @@ export async function invokeDiec(
       error: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+/**
+ * Discovers all v2.0 interactive reverse-engineering backends in priority order:
+ * ida-live -> ida-headless -> ghidra -> rizin -> rea -> jadx
+ */
+export async function discoverReBackends(
+  opts: ReSessionOptions = {}
+): Promise<EnginesDiscoveryResult> {
+  const [idaLive, reaStatus] = await Promise.all([
+    pingIdaLive(opts),
+    checkReaStatus({ timeoutMs: 4000 }).catch(() => ({
+      available: false,
+      providers: [],
+      error: "REA probe failed",
+    })),
+  ]);
+
+  const idaPluginInstalled = isIdaLivePluginInstalled();
+  const idaHeadlessPath = findIdaHeadlessExecutable();
+  const ghidraHeadlessPath = getGhidraHeadlessPath();
+  const rizinPath = findRizinExecutable();
+  const jadxPath = findJadxExecutable();
+  const reaCmd = resolveReaCommand();
+  const nodeSupported = isSupportedReaNodeVersion(process.version);
+  const reaReady = Boolean(reaStatus.available && nodeSupported);
+
+  const backends: ReBackendStatus[] = [
+    {
+      id: "ida-live",
+      name: "IDA Pro Live (JSON-RPC Plugin)",
+      available: idaLive.connected || idaPluginInstalled,
+      ready: idaLive.connected,
+      priority: 1,
+      path: idaLive.endpoint,
+      version: idaLive.info?.idaVersion,
+      capabilities: [
+        "list_functions",
+        "decompile",
+        "disassemble",
+        "xrefs",
+        "read_bytes",
+        "annotate",
+      ],
+      notes: idaLive.connected
+        ? `Connected to live IDA (${idaLive.info?.programName ?? "unknown"}, Hex-Rays=${Boolean(idaLive.info?.hasHexRays)})`
+        : idaPluginInstalled
+          ? "Plugin installed; open target in IDA Pro to activate live bridge."
+          : "Live plugin not running on 127.0.0.1:18473.",
+      installHint: !idaPluginInstalled ? "maa setup --ida-plugin" : undefined,
+    },
+    {
+      id: "ida-headless",
+      name: "IDA Pro Headless (idat64)",
+      available: Boolean(idaHeadlessPath),
+      ready: Boolean(idaHeadlessPath),
+      priority: 2,
+      path: idaHeadlessPath,
+      capabilities: ["list_functions", "decompile", "xrefs"],
+      notes: idaHeadlessPath
+        ? `Ready (${idaHeadlessPath})`
+        : "IDA Pro headless executable (idat64/idat) not found.",
+    },
+    {
+      id: "ghidra",
+      name: "Ghidra Headless (Cached Project)",
+      available: Boolean(ghidraHeadlessPath),
+      ready: Boolean(ghidraHeadlessPath),
+      priority: 3,
+      path: ghidraHeadlessPath,
+      capabilities: [
+        "list_functions",
+        "decompile",
+        "disassemble",
+        "xrefs",
+        "read_bytes",
+      ],
+      notes: ghidraHeadlessPath
+        ? `Ready (${ghidraHeadlessPath})`
+        : "Ghidra analyzeHeadless not found.",
+      installHint: !ghidraHeadlessPath
+        ? "Set GHIDRA_INSTALL_DIR or install Ghidra to C:\\ghidra or /opt/ghidra"
+        : undefined,
+    },
+    {
+      id: "rizin",
+      name: "Rizin + rz-ghidra",
+      available: Boolean(rizinPath),
+      ready: Boolean(rizinPath),
+      priority: 4,
+      path: rizinPath,
+      version: rizinPath ? probeVersion(rizinPath, ["-v"]) : undefined,
+      capabilities: [
+        "list_functions",
+        "decompile",
+        "disassemble",
+        "xrefs",
+        "read_bytes",
+      ],
+      notes: rizinPath
+        ? `Ready (${rizinPath})`
+        : "Rizin not found on PATH or ~/.maa/engines/rizin.",
+      installHint: !rizinPath ? "maa setup --install-decompiler" : undefined,
+    },
+    {
+      id: "rea",
+      name: "REA (Reverse Engineer Anything)",
+      available: reaReady || (!reaCmd.viaNpx && nodeSupported),
+      ready: reaReady,
+      priority: 5,
+      path: reaCmd.displayPath,
+      capabilities: ["list_functions", "decompile", "xrefs"],
+      notes: reaReady
+        ? "REA CLI ready."
+        : !nodeSupported
+          ? `Requires Node.js ^22.23.4 || ^24.22.1 || >=26.12.1 (current: ${process.version}).`
+          : "REA CLI not ready.",
+    },
+    {
+      id: "jadx",
+      name: "JADX Android / Java Decompiler",
+      available: Boolean(jadxPath),
+      ready: Boolean(jadxPath),
+      priority: 6,
+      path: jadxPath,
+      version: jadxPath ? probeVersion(jadxPath, ["--version"]) : undefined,
+      capabilities: ["list_functions", "decompile", "xrefs"],
+      notes: jadxPath
+        ? `Ready (${jadxPath})`
+        : "JADX not found on PATH or ~/.maa/engines/jadx.",
+      installHint: !jadxPath ? "Install JADX or set JADX_PATH" : undefined,
+    },
+  ];
+
+  const availableBackends: ReBackendId[] = backends
+    .filter((b) => b.ready)
+    .map((b) => b.id);
+
+  return {
+    backends,
+    primaryBackend: availableBackends[0] ?? null,
+    availableBackends,
+    idaPluginInstalled,
+    idaLiveConnected: idaLive.connected,
+    summary: {
+      total: backends.length,
+      availableCount: backends.filter((b) => b.available).length,
+      readyCount: availableBackends.length,
+    },
+  };
 }

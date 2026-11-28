@@ -571,3 +571,210 @@ export interface EngineStatus {
   hint?: string;
   providers?: ReaProviderStatus[];
 }
+
+// ============================================================================
+// MAA v2.0 Interactive Multi-Engine Reverse Engineering Types
+// ============================================================================
+
+export type ReBackendId =
+  | "ida-live"
+  | "ida-headless"
+  | "ghidra"
+  | "rizin"
+  | "rea"
+  | "jadx";
+
+export interface ReFunctionInfo {
+  address: string;
+  name: string;
+  size: number;
+  signature?: string;
+  callingConvention?: string;
+  referencedApis?: string[];
+  callers?: string[];
+  callees?: string[];
+  decompilable?: boolean;
+}
+
+export interface ReListFunctionsOptions {
+  filter?: string;
+  limit?: number;
+  offset?: number;
+  backend?: ReBackendId;
+}
+
+export interface ReListFunctionsResult {
+  backend: ReBackendId;
+  target: string;
+  total: number;
+  offset: number;
+  limit: number;
+  functions: ReFunctionInfo[];
+  durationMs?: number;
+}
+
+export interface ReDecompileResult {
+  backend: ReBackendId;
+  target: string;
+  functionName: string;
+  address: string;
+  code: string;
+  language: "c" | "java" | "pseudocode" | "asm";
+  isFallbackDisasm: boolean;
+  disassembly?: string;
+  warning?: string;
+  durationMs?: number;
+}
+
+export interface ReDisasmInstruction {
+  address: string;
+  bytes?: string;
+  mnemonic: string;
+  operands: string;
+  opstr?: string;
+  comment?: string;
+}
+
+export interface ReDisasmResult {
+  backend: ReBackendId;
+  target: string;
+  address: string;
+  functionName?: string;
+  instructions: ReDisasmInstruction[];
+  text: string;
+  durationMs?: number;
+}
+
+export interface ReXref {
+  direction: "to" | "from";
+  fromAddress: string;
+  toAddress: string;
+  fromFunction?: string;
+  toFunction?: string;
+  type?: string;
+  context?: string;
+}
+
+export interface ReXrefsResult {
+  backend: ReBackendId;
+  target: string;
+  query: string;
+  address?: string;
+  xrefs: ReXref[];
+  durationMs?: number;
+}
+
+export interface ReBytesResult {
+  backend: ReBackendId;
+  target: string;
+  address: string;
+  offset?: number;
+  size: number;
+  hex: string;
+  ascii: string;
+  bytes: number[];
+  base64: string;
+}
+
+export interface ReAnnotateOptions {
+  newName?: string;
+  comment?: string;
+  repeatable?: boolean;
+}
+
+export interface ReAnnotateResult {
+  backend: ReBackendId;
+  target: string;
+  address: string;
+  action: "rename" | "comment" | "both";
+  success: boolean;
+  newName?: string;
+  comment?: string;
+  message?: string;
+}
+
+export interface ReOverviewSection {
+  name: string;
+  virtualAddress: string;
+  virtualSize: number;
+  rawAddress?: number;
+  rawSize?: number;
+  entropy?: number;
+  permissions?: string;
+  isExecutable?: boolean;
+  isWritable?: boolean;
+}
+
+export interface ReOverviewImport {
+  library: string;
+  name: string;
+  address?: string;
+  ordinal?: number;
+}
+
+export interface ReOverviewExport {
+  name: string;
+  address: string;
+  ordinal?: number;
+}
+
+export interface ReOverviewString {
+  value: string;
+  address?: string;
+  offset?: number;
+  encoding?: string;
+  xrefFunctions?: string[];
+}
+
+export interface ReOverviewResult {
+  target: string;
+  fileName: string;
+  format: SampleFormat | string;
+  architecture: string;
+  bitness: number;
+  imageBase?: string;
+  entryPoints: string[];
+  tlsCallbacks: string[];
+  hashes: FileHashes;
+  sections: ReOverviewSection[];
+  imports: ReOverviewImport[];
+  exports: ReOverviewExport[];
+  strings: ReOverviewString[];
+  functionCount?: number;
+  availableBackends: ReBackendId[];
+  recommendedBackend: ReBackendId | null;
+  notes: string[];
+}
+
+export interface ReBackendStatus {
+  id: ReBackendId;
+  name: string;
+  available: boolean;
+  ready: boolean;
+  priority: number;
+  path?: string;
+  version?: string;
+  capabilities: string[];
+  notes?: string;
+  installHint?: string;
+}
+
+export interface EnginesDiscoveryResult {
+  backends: ReBackendStatus[];
+  primaryBackend: ReBackendId | null;
+  availableBackends: ReBackendId[];
+  idaPluginInstalled: boolean;
+  idaLiveConnected: boolean;
+  summary: {
+    total: number;
+    availableCount: number;
+    readyCount: number;
+  };
+}
+
+export interface ReSessionOptions {
+  backend?: ReBackendId;
+  timeoutMs?: number;
+  idaHost?: string;
+  idaPort?: number;
+}

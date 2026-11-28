@@ -16,8 +16,7 @@ import {
   analyzeDecompiledCode,
   analyzeReaCodeArtifacts,
 } from "../src/analysis/codeAnalyzer.js";
-import { computeVerdict, generateVerdict } from "../src/analysis/verdictEngine.js";
-import { triageBuffer } from "../src/mcp/server.js";
+import { buildBinaryOverview } from "../src/analysis/binaryOverview.js";
 
 function buildSuspiciousPe32(): Buffer {
   const buf = Buffer.alloc(0x800, 0);
@@ -242,65 +241,37 @@ describe("REA Bridge, Code-Chain Verification & Verdict Enforcement", () => {
     assert.ok(malRes.chains?.some((c) => c.chainType === "infostealer_exfil"));
   });
 
-  it("enforces SURFACE_TRIAGE_ONLY cap on shallow PE triage vs CODE_VERIFIED with chains", () => {
-    const peBuf = buildSuspiciousPe32();
-    const triage = triageBuffer(peBuf, "suspicious_pe.exe");
+  it("keeps buildBinaryOverview strictly factual without blind verdicts, while codeAnalyzer inspects decompiled code", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "maa-rea-overview-"));
+    try {
+      const tmpPe = path.join(tmpDir, "suspicious_pe.exe");
+      const peBuf = buildSuspiciousPe32();
+      await fs.writeFile(tmpPe, peBuf);
 
-    // Shallow PE triage alone must NOT scream MALICIOUS without code verification
-    assert.equal(triage.verdict.verificationMode, "SURFACE_TRIAGE_ONLY");
-    assert.ok(triage.verdict.threatScore <= 39);
-    assert.notEqual(triage.verdict.verdict, "malicious");
-    assert.notEqual(triage.verdict.verdict, "likely_malicious");
-    assert.ok(
-      triage.verdict.unknownGaps.some((g) => /No-Blind-Verdict/i.test(g)),
-      "Must explain No-Blind-Verdict policy in unknownGaps"
-    );
+      const overview = await buildBinaryOverview(tmpPe, { skipBackendDiscovery: true });
+      assert.equal(overview.format, "pe32");
+      assert.ok(overview.strings.length > 0);
+      // Must NEVER emit blind MALICIOUS verdicts or threat scores from static overview
+      assert.equal((overview as unknown as Record<string, unknown>).verdict, undefined);
+      assert.equal((overview as unknown as Record<string, unknown>).threatScore, undefined);
+      assert.equal(JSON.stringify(overview).includes("MALICIOUS"), false);
 
-    // Once REA-decompiled code with a verified malicious chain is supplied, CODE_VERIFIED unlocks full verdict
-    const codeAnalysis = analyzeDecompiledCode(
-      `
-      void run_implant(DWORD pid, void* payload, SIZE_T sz) {
-        HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
-        LPVOID mem = VirtualAllocEx(h, NULL, sz, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-        WriteProcessMemory(h, mem, payload, sz, NULL);
-        CreateRemoteThread(h, NULL, 0, (LPTHREAD_START_ROUTINE)mem, NULL, 0, NULL);
-      }
-      `,
-      { languageHint: "c", provider: "ghidra", functionName: "run_implant", address: "0x401000" }
-    );
-
-    const verifiedVerdict = computeVerdict({
-      sampleName: "suspicious_pe.exe",
-      format: "pe32",
-      hashes: triage.hashes,
-      pe: triage.pe,
-      strings: triage.strings,
-      iocs: triage.iocs,
-      antiAnalysis: triage.antiAnalysis,
-      mitre: triage.mitre,
-      yaraMatches: triage.yaraMatches,
-      codeAnalysis,
-      verificationMode: "CODE_VERIFIED",
-      reaProvider: "ghidra",
-      reaEvidenceId: "ev_rea_verified_1",
-    });
-
-    assert.equal(verifiedVerdict.verificationMode, "CODE_VERIFIED");
-    assert.ok((verifiedVerdict.codeChains?.length ?? 0) >= 1);
-    assert.ok(verifiedVerdict.threatScore >= 70);
-    assert.equal(verifiedVerdict.verdict, "malicious");
-    assert.match(verifiedVerdict.markdownReport, /CODE_VERIFIED/);
-    assert.match(verifiedVerdict.markdownReport, /ev_rea_verified_1/);
-
-    // Requesting CODE_VERIFIED without codeAnalysis/deobfuscation must downgrade to SURFACE_TRIAGE_ONLY
-    const downgraded = generateVerdict({
-      sampleName: "suspicious_pe.exe",
-      format: "pe32",
-      hashes: triage.hashes,
-      pe: triage.pe,
-      verificationMode: "CODE_VERIFIED",
-    });
-    assert.equal(downgraded.verificationMode, "SURFACE_TRIAGE_ONLY");
-    assert.ok(downgraded.threatScore <= 39);
+      // Once decompiled code with a real injection chain is read, codeAnalyzer identifies the chain
+      const codeAnalysis = analyzeDecompiledCode(
+        `
+        void run_implant(DWORD pid, void* payload, SIZE_T sz) {
+          HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+          LPVOID mem = VirtualAllocEx(h, NULL, sz, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+          WriteProcessMemory(h, mem, payload, sz, NULL);
+          CreateRemoteThread(h, NULL, 0, (LPTHREAD_START_ROUTINE)mem, NULL, 0, NULL);
+        }
+        `,
+        { languageHint: "c", provider: "ghidra", functionName: "run_implant", address: "0x401000" }
+      );
+      assert.ok((codeAnalysis.chains?.length ?? 0) >= 1);
+      assert.ok(codeAnalysis.chains?.some((c) => c.chainType === "process_injection"));
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

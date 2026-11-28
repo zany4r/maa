@@ -8,6 +8,7 @@ Usage (headless):
 """
 
 import json
+import os
 import ida_auto
 import ida_funcs
 import ida_ida
@@ -98,7 +99,7 @@ def extract_for_maa(output_path=None, include_decompile=True, max_strings=500, m
                 "virtualAddress": f"0x{ea:x}",
                 "suspicious": suspicious,
             })
-            if suspicious:
+            if suspicious or len(suspicious_xrefs) < 2000:
                 for xref in idautils.XrefsTo(ea):
                     fn = ida_funcs.get_func(xref.frm)
                     fn_name = ida_funcs.get_func_name(fn.start_ea) if fn else None
@@ -144,6 +145,28 @@ def extract_for_maa(output_path=None, include_decompile=True, max_strings=500, m
             "xrefFunctions": xrefs,
         })
 
+    functions_out = []
+    for fea in idautils.Functions():
+        fn = ida_funcs.get_func(fea)
+        fname = ida_funcs.get_func_name(fea) or f"sub_{fea:x}"
+        fsize = (fn.end_ea - fn.start_ea) if fn else 0
+        functions_out.append({
+            "name": fname,
+            "address": f"0x{fea:x}",
+            "size": fsize,
+        })
+        if include_decompile and (
+            fname.lower() in ("main", "_main", "wmain", "_wmain", "winmain", "wwinmain", "start", "_start")
+            or fname.lower().startswith("entry")
+        ):
+            funcs_to_decompile.setdefault(fea, set())
+
+    # Ensure we also include the first several functions if few were queued
+    for fitem in functions_out[:15]:
+        if len(funcs_to_decompile) >= max_decompile:
+            break
+        funcs_to_decompile.setdefault(int(fitem["address"], 16), set())
+
     decompiled = []
     if include_decompile and HAS_HEXRAYS:
         for fea in sorted(funcs_to_decompile.keys())[:max_decompile]:
@@ -172,6 +195,7 @@ def extract_for_maa(output_path=None, include_decompile=True, max_strings=500, m
         "sha256": sha256_bytes.hex() if sha256_bytes else None,
         "hasHexRays": HAS_HEXRAYS,
         "functionCount": ida_funcs.get_func_qty(),
+        "functions": functions_out,
         "imports": imports_out,
         "suspiciousApiXrefs": suspicious_xrefs,
         "strings": strings_out,
@@ -185,6 +209,6 @@ def extract_for_maa(output_path=None, include_decompile=True, max_strings=500, m
 
 
 if __name__ == "__main__":
-    out = idc.ARGV[1] if len(idc.ARGV) > 1 else "maa_ida_output.json"
+    out = os.environ.get("MAA_IDA_OUT") or (idc.ARGV[1] if len(idc.ARGV) > 1 else "maa_ida_output.json")
     extract_for_maa(out, include_decompile=True)
     idc.qexit(0)

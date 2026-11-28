@@ -10,9 +10,9 @@ import {
 } from "../src/index.js";
 import { scanShellcode } from "../src/engines/static/archiveAndScript.js";
 import { analyzeDecompiledCode } from "../src/analysis/codeAnalyzer.js";
-import { generateVerdict } from "../src/analysis/verdictEngine.js";
+import { buildBinaryOverview } from "../src/analysis/binaryOverview.js";
+import { formatAnalystReport } from "../src/analysis/reportFormatter.js";
 import { listEngineStatuses } from "../src/bridges/engineManager.js";
-import { triageBuffer } from "../src/mcp/server.js";
 
 function buildSyntheticPe32(): Buffer {
   const buf = Buffer.alloc(0x600, 0);
@@ -102,24 +102,30 @@ describe("Malware Analysis Anything (MAA) — Integration Suite", () => {
       assert.ok(rec.evidence_id.startsWith("ev_"));
       assert.equal(ledger.listEvidenceForSample(session.session_id).length, 2);
 
-      const triage = triageBuffer(peBuf, "synthetic.exe");
-      assert.equal(triage.format, "pe32");
-      assert.ok(triage.verdict.threatScore >= 0);
-      assert.ok(triage.strings.overallEntropy > 0);
+      const overview = await buildBinaryOverview(tmpPe, { skipBackendDiscovery: true });
+      assert.equal(overview.format, "pe32");
+      assert.ok(overview.hashes.sha256.length === 64);
+      assert.ok(overview.sections.length >= 2);
       assert.ok(computeShannonEntropy(peBuf) > 0);
+      assert.equal((overview as unknown as Record<string, unknown>).verdict, undefined);
+      assert.equal((overview as unknown as Record<string, unknown>).threatScore, undefined);
 
-      const verdict = generateVerdict({
+      const report = formatAnalystReport({
         sampleName: "synthetic.exe",
-        format: "pe32",
-        hashes: triage.hashes,
-        pe: triage.pe,
-        strings: triage.strings,
-        iocs: triage.iocs,
-        antiAnalysis: triage.antiAnalysis,
-        mitre: triage.mitre,
-        yaraMatches: triage.yaraMatches,
+        sha256: overview.hashes.sha256,
+        format: overview.format,
+        conclusion: "Synthetic test PE with no malicious code paths.",
+        codeFindings: [
+          {
+            functionName: "sub_0",
+            address: "0x00401000",
+            behavior: "Reads fs:[0x30] in synthetic test fixture.",
+            summary: "Synthetic PEB shellcode pattern",
+          },
+        ],
       });
-      assert.ok(verdict.markdownReport.includes("synthetic.exe"));
+      assert.ok(report.includes("synthetic.exe"));
+      assert.ok(report.includes("0x00401000"));
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

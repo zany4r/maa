@@ -1,17 +1,15 @@
 #!/usr/bin/env node
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { detectAntiAnalysis } from "../analysis/antiAnalysis.js";
-import { analyzeDecompiledCode } from "../analysis/codeAnalyzer.js";
+import { fileURLToPath } from "node:url";
+import { buildBinaryOverview } from "../analysis/binaryOverview.js";
+import { type ByteDecodeOperation, decodeBytes } from "../analysis/byteDecoder.js";
 import { deobfuscateScript } from "../analysis/deobfuscator.js";
-import { extractIocs } from "../analysis/iocExtractor.js";
-import { generateSigmaRules } from "../analysis/sigmaGenerator.js";
-import { generateYaraRule, scanWithYara } from "../analysis/yaraEngine.js";
-import { discoverEnginesWithRea } from "../bridges/engineManager.js";
-import { inspectArchiveAndScript, scanShellcode } from "../engines/static/archiveAndScript.js";
-import { analyzeStringsAndEntropy } from "../engines/static/stringsAndEntropy.js";
-import { auditSample, startMcpServer, triageBuffer } from "../mcp/server.js";
-import type { Severity } from "../types/index.js";
+import { discoverReBackends } from "../bridges/engineManager.js";
+import { ReSession } from "../bridges/reSession.js";
+import { startMcpServer } from "../mcp/server.js";
+import type { ReBackendId } from "../types/index.js";
 import { runSetup } from "./setup.js";
 
 const USE_COLOR = process.stdout.isTTY !== false && !process.env.NO_COLOR;
@@ -28,62 +26,77 @@ const c = {
   white: USE_COLOR ? "\x1b[37m" : "",
 };
 
-function severityColor(sev: Severity): string {
-  switch (sev) {
-    case "critical":
-    case "high":
-      return c.red;
-    case "medium":
-      return c.yellow;
-    case "low":
-      return c.cyan;
-    default:
-      return c.green;
+function readPackageVersion(): string {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pkgPath = path.resolve(here, "..", "..", "package.json");
+    const raw = fsSync.readFileSync(pkgPath, "utf8");
+    const pkg = JSON.parse(raw) as { version?: string };
+    return pkg.version ?? "2.0.0";
+  } catch {
+    return "2.0.0";
   }
 }
 
+const VERSION = readPackageVersion();
+
 function printBanner(): void {
   console.log(
-    `${c.cyan}${c.bold}Malware Analysis Anything (maa)${c.reset} ${c.dim}v1.0.3${c.reset}`
+    `${c.cyan}${c.bold}Malware Analysis Anything (maa)${c.reset} ${c.dim}v${VERSION}${c.reset}`
   );
   console.log(
-    `${c.dim}REA-powered, code-first malware auditing, deobfuscation, YARA/Sigma & MITRE ATT&CK.${c.reset}\n`
+    `${c.dim}Interactive RE-first MCP & CLI (IDA Pro, Ghidra, Rizin/rz-ghidra, JADX, REA).${c.reset}\n`
   );
 }
 
 function printHelp(): void {
   printBanner();
   console.log(`${c.bold}USAGE:${c.reset}
-  maa audit <file> [options]         REA-first deep code audit (CODE_VERIFIED verdict, chains, IOCs, YARA, Sigma)
-  maa triage <file> [options]        Fast static surface triage (PE/ELF/Mach-O, IOCs, YARA, MITRE)
-  maa scan <file> [options]          Scan with YARA, anti-analysis, archive & shellcode hunters
-  maa iocs <file> [options]          Extract Network, Host, and Crypto IOCs
-  maa yara <file> [options]          Scan with built-in/custom YARA rules (or --generate)
-  maa sigma <file> [options]         Auto-generate Sigma YAML behavioral detection rules
-  maa deobf <file> [options]         Multi-layer script deobfuscator (PS, Batch, JS, VBA)
-  maa analyze-code <file> [options]  Analyze decompiled C/C++/C#/JS/Py/Go/Rust for malware routines
-  maa mitre <file> [options]         Map behaviors/APIs to MITRE ATT&CK & classify family
-  maa report <file> [options]        Generate full analyst Markdown report (+ YARA/Sigma)
-  maa engines [--json]               Check REA, active RE providers (IDA/Ghidra/Hopper/Rizin/JS) & tools
-  maa setup [options]                Auto-detect & register maa in installed MCP clients
-  maa mcp                            Start the stdio Model Context Protocol (MCP) server
+  maa info <file> [--json]                                  Factual binary overview (hashes, format, sections, imports, strings)
+  maa functions <file> [--filter <q>] [--limit <n>] [opts]  List & filter functions via active RE backend
+  maa decompile <file> <fn_or_addr> [--backend <id>]        Decompile function to C/Java pseudocode (with disasm fallback)
+  maa xrefs <file> <symbol_or_addr> [--backend <id>]        Cross-references (XREFs) to/from a symbol, string, or address
+  maa bytes <file> <addr> <len> [--backend <id>]            Read raw bytes at virtual address or file offset
+  maa decode <hex_or_b64> [--xor <k>] [--rc4 <k>] [opts]    Decode extracted buffers (XOR, RC4, Base64, hex, zlib)
+  maa deobf <file> [--lang <lang>] [--json]                 Multi-layer script deobfuscator (PowerShell, Batch, JS, VBA)
+  maa engines [--json]                                      Discover RE backends (IDA Live/Headless, Ghidra, Rizin, JADX, REA)
+  maa setup [options]                                       Register maa in MCP clients & inspect RE engine readiness
+  maa mcp                                                   Start the stdio Model Context Protocol (MCP) server
 
-${c.bold}OPTIONS:${c.reset}
-  --provider <name>      Preferred REA provider for 'audit' (idapro, ghidra, hopper, rizin, js)
-  --max-decompile <n>    Max suspicious procedures to decompile in 'audit' (default: 5)
+${c.bold}SETUP OPTIONS:${c.reset}
+  --ida-plugin           Install bridge/ida/maa_ida_live.py into IDA Pro plugins/
+  --install-decompiler   Download & install portable Rizin + rz-ghidra into ~/.maa/engines/rizin/
+  --client <name>        Target specific MCP client(s) (claude-desktop, claude-code, cursor, antigravity, windsurf, vscode, all)
+  -y, --yes              Apply setup changes without interactive confirmation
+  --dry-run              Preview setup changes without modifying files
+  --local                Register local 'node dist/mcp/server.js' instead of npx
+
+${c.bold}COMMON OPTIONS:${c.reset}
+  --backend <id>         Select RE backend: ida-live, ida-headless, ghidra, rizin, rea, jadx
+  --filter <q>           Filter function names/addresses ('functions')
+  --limit <n>            Max functions to return ('functions', default: 100)
+  --xor <key>            XOR key (hex like 0x41 / deadbeef or ASCII) for 'decode'
+  --rc4 <key>            RC4 key (hex or ASCII) for 'decode'
+  --b64                  Base64-decode input first in 'decode'
+  --zlib                 Decompress zlib/gzip/deflate in 'decode'
+  --lang <language>      Language hint for 'deobf' (powershell, batch, javascript, vba)
   --json                 Emit machine-readable JSON output
-  --out <path>           Write output (JSON, Markdown, YARA, or Sigma) to a file
-  --rules <path>         Custom YARA rule file for 'yara' or 'scan'
-  --generate             Generate a new YARA rule from the target sample ('yara' command)
-  --lang <language>      Language hint for 'deobf' or 'analyze-code'
-  --client <name>        Target specific MCP client(s) for 'setup' (or 'all')
-  -y, --yes              Apply 'setup' changes without interactive confirmation
-  --dry-run              Preview 'setup' config diff without modifying any files
-  --local                Register local 'node dist/mcp/server.js' instead of npx in 'setup'
+  --out <path>           Write output to a file
   -h, --help             Show this help message
   -v, --version          Show version
 `);
 }
+
+const VALUE_FLAGS = new Set([
+  "--out",
+  "--lang",
+  "--client",
+  "--backend",
+  "--filter",
+  "--limit",
+  "--xor",
+  "--rc4",
+]);
 
 function getFlag(args: string[], flag: string): string | undefined {
   const prefix = `${flag}=`;
@@ -103,25 +116,20 @@ function hasFlag(args: string[], flag: string): boolean {
   return args.includes(flag);
 }
 
-function getPositionalTarget(args: string[]): string | undefined {
+function getPositionalArgs(args: string[]): string[] {
+  const positionals: string[] = [];
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
-    if (
-      arg === "--out" ||
-      arg === "--rules" ||
-      arg === "--lang" ||
-      arg === "--client" ||
-      arg === "--provider" ||
-      arg === "--max-decompile"
-    ) {
+    if (VALUE_FLAGS.has(arg)) {
       i++;
       continue;
     }
-    if (!arg.startsWith("-")) {
-      return arg;
+    if (arg.startsWith("-")) {
+      continue;
     }
+    positionals.push(arg);
   }
-  return undefined;
+  return positionals;
 }
 
 async function emitOutput(
@@ -147,12 +155,36 @@ async function emitOutput(
   }
 }
 
-function requireTarget(target: string | undefined, cmd: string): string {
-  if (!target) {
-    console.error(`${c.red}Error:${c.reset} Missing <file> argument for '${cmd}'. Run 'maa --help' for usage.`);
+function requireArg(val: string | undefined, label: string, cmd: string): string {
+  if (!val) {
+    console.error(`${c.red}Error:${c.reset} Missing ${label} argument for '${cmd}'. Run 'maa --help' for usage.`);
     process.exit(1);
   }
-  return path.resolve(target);
+  return val;
+}
+
+function parseBackend(raw?: string): ReBackendId | undefined {
+  if (!raw) return undefined;
+  const valid: ReBackendId[] = [
+    "ida-live",
+    "ida-headless",
+    "ghidra",
+    "rizin",
+    "rea",
+    "jadx",
+  ];
+  if (!valid.includes(raw as ReBackendId)) {
+    throw new Error(`Invalid backend '${raw}'. Valid backends: ${valid.join(", ")}`);
+  }
+  return raw as ReBackendId;
+}
+
+function looksLikeHex(input: string): boolean {
+  const cleaned = input
+    .replace(/0x/gi, "")
+    .replace(/\\x/gi, "")
+    .replace(/[\s,:;-]+/g, "");
+  return cleaned.length > 0 && cleaned.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(cleaned);
 }
 
 async function main(): Promise<void> {
@@ -165,15 +197,14 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "-v" || cmd === "--version") {
-    console.log("1.0.0");
+    console.log(VERSION);
     return;
   }
 
   const jsonMode = hasFlag(args, "--json");
   const outPath = getFlag(args, "--out");
-  const rulesPath = getFlag(args, "--rules");
-  const langHint = getFlag(args, "--lang");
-  const targetArg = getPositionalTarget(args);
+  const backend = parseBackend(getFlag(args, "--backend"));
+  const pos = getPositionalArgs(args);
 
   if (cmd === "mcp") {
     await startMcpServer();
@@ -188,6 +219,8 @@ async function main(): Promise<void> {
         dryRun: hasFlag(args, "--dry-run"),
         local: hasFlag(args, "--local"),
         json: jsonMode,
+        idaPlugin: hasFlag(args, "--ida-plugin"),
+        installDecompiler: hasFlag(args, "--install-decompiler"),
       },
       c,
       printBanner
@@ -196,56 +229,30 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "engines") {
-    const report = await discoverEnginesWithRea();
+    const report = await discoverReBackends();
     await emitOutput(
       report,
       () => {
         printBanner();
-        console.log(`${c.bold}Primary Reverse Engineering Engine (REA):${c.reset}`);
-        const reaBadge = report.rea.available
-          ? `${c.green}[READY]${c.reset}`
-          : `${c.yellow}[UNAVAILABLE]${c.reset}`;
-        const reaLoc = report.rea.path ? ` -> ${c.cyan}${report.rea.path}${c.reset}` : "";
-        console.log(`  ${reaBadge} ${c.bold}${report.rea.name}${c.reset}${reaLoc}`);
-        if (report.rea.notes) {
-          console.log(`    ${c.dim}${report.rea.notes}${c.reset}`);
-        }
-        if (report.rea.hint) {
-          console.log(`    ${c.yellow}Hint:${c.reset} ${report.rea.hint}`);
-        }
-        if (report.reaProviders.length > 0) {
-          console.log(`\n${c.bold}REA Providers:${c.reset}`);
-          for (const p of report.reaProviders) {
-            const pBadge = p.available
-              ? `${c.green}[ACTIVE]${c.reset}`
-              : `${c.dim}[INACTIVE]${c.reset}`;
-            const pVer = p.version ? ` ${c.dim}(${p.version})${c.reset}` : "";
-            console.log(`  ${pBadge} ${c.bold}${p.name ?? p.id}${c.reset}${pVer}`);
+        console.log(`${c.bold}Interactive RE Backends:${c.reset}`);
+        for (const b of report.backends) {
+          const badge = b.ready
+            ? `${c.green}[READY]${c.reset}`
+            : b.available
+              ? `${c.yellow}[INSTALLED]${c.reset}`
+              : `${c.dim}[MISSING]${c.reset}`;
+          const ver = b.version ? ` ${c.dim}(${b.version})${c.reset}` : "";
+          const loc = b.path ? ` -> ${c.cyan}${b.path}${c.reset}` : "";
+          console.log(`  ${badge} ${c.bold}${b.name}${c.reset}${ver}${loc}`);
+          if (b.notes) {
+            console.log(`    ${c.dim}${b.notes}${c.reset}`);
+          }
+          if (!b.ready && b.installHint) {
+            console.log(`    ${c.yellow}Setup:${c.reset} ${b.installHint}`);
           }
         }
-
-        console.log(`\n${c.bold}Local & Fallback Engines:${c.reset}`);
-        const entries = [
-          report.builtin,
-          report.ghidra,
-          report.idaPro,
-          report.jadx,
-          report.rizin,
-          report.yara,
-          report.floss,
-          report.diec,
-          report.java,
-        ];
-        for (const eng of entries) {
-          const badge = eng.available
-            ? `${c.green}[READY]${c.reset}`
-            : `${c.dim}[MISSING]${c.reset}`;
-          const ver = eng.version ? ` ${c.dim}(${eng.version})${c.reset}` : "";
-          const loc = eng.path ? ` -> ${c.cyan}${eng.path}${c.reset}` : "";
-          console.log(`  ${badge} ${c.bold}${eng.name}${c.reset}${ver}${loc}`);
-        }
         console.log(
-          `\n${c.dim}Primary: ${report.primaryEngine.toUpperCase()} | Available: ${report.summary.availableCount}/${report.summary.total} (external: ${report.summary.externalAvailableCount}, fallbackActive: ${report.summary.fallbackActive})${c.reset}`
+          `\n${c.dim}Primary: ${report.primaryBackend ?? "none"} | Ready: ${report.summary.readyCount}/${report.summary.total}${c.reset}`
         );
       },
       { json: jsonMode, outPath }
@@ -253,236 +260,204 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "audit") {
-    const filePath = requireTarget(targetArg, cmd);
-    const provider = getFlag(args, "--provider");
-    const maxDecRaw = getFlag(args, "--max-decompile");
-    const maxDecompile = maxDecRaw ? Number.parseInt(maxDecRaw, 10) : undefined;
-    const bundle = await auditSample(filePath, {
-      provider,
-      maxDecompile: Number.isFinite(maxDecompile) ? maxDecompile : undefined,
+  if (cmd === "info") {
+    const filePath = path.resolve(requireArg(pos[0], "<file>", cmd));
+    const overview = await buildBinaryOverview(filePath);
+    await emitOutput(
+      overview,
+      () => {
+        printBanner();
+        console.log(`${c.bold}File:${c.reset}         ${overview.fileName} (${overview.format}, ${overview.architecture}/${overview.bitness}-bit)`);
+        console.log(`${c.bold}SHA-256:${c.reset}      ${overview.hashes.sha256}`);
+        console.log(`${c.bold}MD5:${c.reset}          ${overview.hashes.md5}`);
+        console.log(`${c.bold}Size/Entropy:${c.reset} ${overview.hashes.sizeBytes} bytes / ${overview.hashes.entropy.toFixed(4)} bits`);
+        if (overview.imageBase) {
+          console.log(`${c.bold}Image Base:${c.reset}   ${overview.imageBase}`);
+        }
+        if (overview.entryPoints.length > 0) {
+          console.log(`${c.bold}Entry Points:${c.reset} ${overview.entryPoints.join(", ")}`);
+        }
+        if (overview.tlsCallbacks.length > 0) {
+          console.log(`${c.bold}TLS Callbacks:${c.reset} ${overview.tlsCallbacks.join(", ")}`);
+        }
+        console.log(
+          `${c.bold}Summary:${c.reset}      Sections=${overview.sections.length} | Imports=${overview.imports.length} | Exports=${overview.exports.length} | Strings=${overview.strings.length}`
+        );
+        if (overview.sections.length > 0) {
+          console.log(`\n${c.bold}Sections:${c.reset}`);
+          for (const s of overview.sections.slice(0, 12)) {
+            console.log(
+              `  ${c.cyan}${s.name.padEnd(10)}${c.reset} VA=${s.virtualAddress} Size=${s.virtualSize} Perm=${s.permissions ?? "?"} Entropy=${s.entropy?.toFixed(2) ?? "?"}`
+            );
+          }
+        }
+        if (overview.imports.length > 0) {
+          console.log(`\n${c.bold}Sample Imports (${overview.imports.length} total):${c.reset}`);
+          for (const imp of overview.imports.slice(0, 15)) {
+            console.log(`  ${c.dim}${imp.library}${c.reset}!${imp.name}`);
+          }
+        }
+        if (overview.notes.length > 0) {
+          console.log(`\n${c.bold}Notes:${c.reset}`);
+          for (const n of overview.notes) {
+            console.log(`  ${c.dim}• ${n}${c.reset}`);
+          }
+        }
+      },
+      { json: jsonMode, outPath }
+    );
+    return;
+  }
+
+  if (cmd === "functions") {
+    const filePath = path.resolve(requireArg(pos[0], "<file>", cmd));
+    const filter = getFlag(args, "--filter");
+    const limitRaw = getFlag(args, "--limit");
+    const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 100;
+    const session = await ReSession.open(filePath, { backend });
+    const result = await session.listFunctions({
+      filter,
+      limit: Number.isFinite(limit) ? limit : 100,
+      backend,
     });
     await emitOutput(
-      bundle,
+      result,
       () => {
         printBanner();
-        const sc = severityColor(bundle.verdict.severity);
-        const modeBadge =
-          bundle.verdict.verificationMode === "CODE_VERIFIED"
-            ? `${c.green}[CODE_VERIFIED]${c.reset}`
-            : `${c.yellow}[SURFACE_TRIAGE_ONLY]${c.reset}`;
-        console.log(`${c.bold}Sample:${c.reset}       ${bundle.sampleName} (${bundle.format})`);
-        console.log(`${c.bold}SHA-256:${c.reset}      ${bundle.hashes.sha256}`);
-        console.log(`${c.bold}Verification:${c.reset} ${modeBadge} ${c.dim}(REA: ${bundle.rea.available ? bundle.rea.provider ?? "ready" : "unavailable"}, decompiled=${bundle.rea.decompiledCount}/${bundle.rea.proceduresCount})${c.reset}`);
-        if (bundle.rea.diagnostic && bundle.verdict.verificationMode !== "CODE_VERIFIED") {
-          console.log(`${c.bold}REA Note:${c.reset}     ${c.yellow}${bundle.rea.diagnostic}${c.reset}`);
-        }
-        if (bundle.rea.hint) {
-          console.log(`${c.bold}REA Hint:${c.reset}     ${c.dim}${bundle.rea.hint}${c.reset}`);
-        }
         console.log(
-          `${c.bold}Verdict:${c.reset}      ${sc}${c.bold}${bundle.verdict.verdict.toUpperCase()}${c.reset} (${bundle.verdict.threatScore}/100, ${bundle.verdict.severity.toUpperCase()})`
+          `${c.bold}Functions (${result.functions.length}/${result.total})${c.reset} ${c.dim}[backend: ${result.backend}]${c.reset}`
         );
-        console.log(`${c.bold}Family:${c.reset}       ${bundle.verdict.classification}`);
-        console.log(
-          `${c.bold}Counts:${c.reset}       Chains=${bundle.codeAnalysis?.chains?.length ?? 0} | IOCs=${bundle.iocs.totalCount} | AntiAnalysis=${bundle.antiAnalysis.totalDetected} | YARA=${bundle.yaraMatches.length} | MITRE=${bundle.mitre.techniques.length} | Sigma=${bundle.sigmaRules?.length ?? 0}`
-        );
-        if (bundle.codeAnalysis?.chains && bundle.codeAnalysis.chains.length > 0) {
-          console.log(`\n${c.bold}Verified Code Chains:${c.reset}`);
-          for (const ch of bundle.codeAnalysis.chains) {
-            console.log(`  ${severityColor(ch.severity)}• [${ch.id}] ${ch.title}${c.reset} (${ch.mitreId}) ${ch.functionName ? `@ ${ch.functionName}` : ""}`);
-          }
+        for (const fn of result.functions) {
+          console.log(
+            `  ${c.cyan}${fn.address.padEnd(14)}${c.reset} ${String(fn.size).padStart(6)}B  ${c.bold}${fn.name}${c.reset}`
+          );
         }
-        if (bundle.mitre.techniques.length > 0) {
-          console.log(`\n${c.bold}MITRE ATT&CK:${c.reset}`);
-          for (const t of bundle.mitre.techniques.slice(0, 8)) {
-            console.log(`  ${c.yellow}• ${t.id}${c.reset} ${t.name} (${t.tactic})`);
-          }
-        }
-        console.log(`\n${c.bold}Summary:${c.reset} ${bundle.verdict.summary}`);
       },
       { json: jsonMode, outPath }
     );
     return;
   }
 
-  if (cmd === "triage") {
-    const filePath = requireTarget(targetArg, cmd);
-    const buffer = await fs.readFile(filePath);
-    const bundle = triageBuffer(buffer, path.basename(filePath));
+  if (cmd === "decompile") {
+    const filePath = path.resolve(requireArg(pos[0], "<file>", cmd));
+    const fnOrAddr = requireArg(pos[1], "<fn_or_addr>", cmd);
+    const session = await ReSession.open(filePath, { backend });
+    const result = await session.decompile(fnOrAddr, { backend });
     await emitOutput(
-      bundle,
+      result,
       () => {
         printBanner();
-        const sc = severityColor(bundle.verdict.severity);
-        console.log(`${c.bold}Sample:${c.reset}         ${bundle.sampleName} (${bundle.format})`);
-        console.log(`${c.bold}SHA-256:${c.reset}        ${bundle.hashes.sha256}`);
-        console.log(`${c.bold}Size / Entropy:${c.reset} ${bundle.hashes.sizeBytes} bytes / ${bundle.hashes.entropy.toFixed(4)} bits`);
         console.log(
-          `${c.bold}Verdict:${c.reset}        ${sc}${c.bold}${bundle.verdict.verdict.toUpperCase()}${c.reset} (${bundle.verdict.threatScore}/100, ${bundle.verdict.severity.toUpperCase()})`
+          `${c.bold}Function:${c.reset} ${result.functionName} @ ${c.cyan}${result.address}${c.reset} ${c.dim}[backend: ${result.backend}, lang: ${result.language}${result.isFallbackDisasm ? ", disasm fallback" : ""}]${c.reset}`
         );
-        console.log(`${c.bold}Family:${c.reset}         ${bundle.verdict.classification}`);
+        if (result.warning) {
+          console.log(`${c.yellow}Warning:${c.reset} ${result.warning}`);
+        }
+        console.log(`\n${result.code}`);
+      },
+      { json: jsonMode, outPath, rawText: result.code }
+    );
+    return;
+  }
+
+  if (cmd === "xrefs") {
+    const filePath = path.resolve(requireArg(pos[0], "<file>", cmd));
+    const symbolOrAddr = requireArg(pos[1], "<symbol_or_addr>", cmd);
+    const session = await ReSession.open(filePath, { backend });
+    const result = await session.getXrefs(symbolOrAddr, { backend });
+    await emitOutput(
+      result,
+      () => {
+        printBanner();
         console.log(
-          `${c.bold}Counts:${c.reset}         IOCs=${bundle.iocs.totalCount} | AntiAnalysis=${bundle.antiAnalysis.totalDetected} | YARA=${bundle.yaraMatches.length} | MITRE=${bundle.mitre.techniques.length}`
+          `${c.bold}XREFs for '${result.query}' (${result.xrefs.length})${c.reset} ${c.dim}[backend: ${result.backend}]${c.reset}`
         );
-        if (bundle.yaraMatches.length > 0) {
-          console.log(`\n${c.bold}YARA Matches:${c.reset}`);
-          for (const m of bundle.yaraMatches) {
-            console.log(`  ${severityColor(m.severity)}• ${m.ruleName}${c.reset} [${m.tags.join(", ")}]`);
-          }
+        for (const x of result.xrefs) {
+          const fromLabel = x.fromFunction ? `${x.fromFunction} (${x.fromAddress})` : x.fromAddress;
+          const toLabel = x.toFunction ? `${x.toFunction} (${x.toAddress})` : x.toAddress;
+          console.log(
+            `  ${c.cyan}[${x.direction}]${c.reset} ${fromLabel} -> ${toLabel}${x.type ? ` ${c.dim}(${x.type})${c.reset}` : ""}`
+          );
         }
-        if (bundle.mitre.techniques.length > 0) {
-          console.log(`\n${c.bold}MITRE ATT&CK:${c.reset}`);
-          for (const t of bundle.mitre.techniques.slice(0, 8)) {
-            console.log(`  ${c.yellow}• ${t.id}${c.reset} ${t.name} (${t.tactic})`);
-          }
-        }
-        console.log(`\n${c.bold}Summary:${c.reset} ${bundle.verdict.summary}`);
       },
       { json: jsonMode, outPath }
     );
     return;
   }
 
-  if (cmd === "scan") {
-    const filePath = requireTarget(targetArg, cmd);
-    const buffer = await fs.readFile(filePath);
-    const customRules = rulesPath ? await fs.readFile(path.resolve(rulesPath), "utf8") : undefined;
-    const yaraMatches = scanWithYara(buffer, customRules);
-    const strRes = analyzeStringsAndEntropy(buffer, { maxStrings: 1500 });
-    const antiAnalysis = detectAntiAnalysis({ strings: strRes.strings.map((s) => s.value) });
-    const shellcode = scanShellcode(buffer);
-    const archive = inspectArchiveAndScript(buffer, path.basename(filePath));
-    const result = { yaraMatches, antiAnalysis, shellcode, archive };
+  if (cmd === "bytes") {
+    const filePath = path.resolve(requireArg(pos[0], "<file>", cmd));
+    const addr = requireArg(pos[1], "<addr>", cmd);
+    const lenRaw = requireArg(pos[2], "<len>", cmd);
+    const size = Number.parseInt(lenRaw, 10);
+    if (!Number.isFinite(size) || size <= 0) {
+      throw new Error(`Invalid byte length '${lenRaw}'. Must be a positive integer.`);
+    }
+    const session = await ReSession.open(filePath, { backend });
+    const result = await session.readBytes(addr, size, { backend });
+    await emitOutput(
+      result,
+      () => {
+        printBanner();
+        console.log(
+          `${c.bold}Bytes @ ${result.address}${c.reset} (${result.size} bytes) ${c.dim}[backend: ${result.backend}]${c.reset}`
+        );
+        console.log(`${c.bold}Hex:${c.reset}    ${result.hex}`);
+        console.log(`${c.bold}ASCII:${c.reset}  ${result.ascii}`);
+        console.log(`${c.bold}Base64:${c.reset} ${result.base64}`);
+      },
+      { json: jsonMode, outPath }
+    );
+    return;
+  }
+
+  if (cmd === "decode") {
+    const input = requireArg(pos[0], "<hex_or_b64>", cmd);
+    const xorKey = getFlag(args, "--xor");
+    const rc4Key = getFlag(args, "--rc4");
+    const useB64 = hasFlag(args, "--b64");
+    const useZlib = hasFlag(args, "--zlib");
+
+    const ops: ByteDecodeOperation[] = [];
+    if (useB64) ops.push("base64");
+    if (xorKey !== undefined) ops.push("xor");
+    if (rc4Key !== undefined) ops.push("rc4");
+    if (useZlib) ops.push("zlib");
+    if (ops.length === 0) {
+      ops.push(looksLikeHex(input) ? "hex" : "base64");
+    }
+
+    const inputEncoding =
+      ops[0] === "hex" || ops[0] === "base64"
+        ? "utf8"
+        : looksLikeHex(input)
+          ? "hex"
+          : "base64";
+
+    const result = decodeBytes({
+      input,
+      inputEncoding,
+      operation: ops,
+      key: xorKey ?? rc4Key,
+    });
 
     await emitOutput(
       result,
       () => {
         printBanner();
-        console.log(`${c.bold}Scan Target:${c.reset} ${path.basename(filePath)}`);
-        console.log(`  YARA Matches:   ${yaraMatches.length}`);
-        console.log(`  Anti-Analysis:  ${antiAnalysis.totalDetected} (score=${antiAnalysis.evasionScore})`);
-        console.log(`  Shellcode Hits: ${shellcode.length}`);
-        console.log(`  Packers:        ${strRes.packerSignatures.map((p) => p.name).join(", ") || "none"}`);
-        if (archive.format !== "unknown") {
-          console.log(`  Archive:        ${archive.format} (${archive.entryCount} entries)`);
-        }
+        console.log(`${c.bold}Operations:${c.reset} ${result.operations.join(" -> ")}`);
+        console.log(`${c.bold}Sizes:${c.reset}      ${result.inputBytes}B -> ${result.outputBytes}B (printable=${(result.printableRatio * 100).toFixed(1)}%)`);
+        console.log(`${c.bold}UTF-8:${c.reset}      ${result.outputUtf8}`);
+        console.log(`${c.bold}Hex:${c.reset}        ${result.outputHex}`);
       },
-      { json: jsonMode, outPath }
-    );
-    return;
-  }
-
-  if (cmd === "iocs") {
-    const filePath = requireTarget(targetArg, cmd);
-    const buffer = await fs.readFile(filePath);
-    const strRes = analyzeStringsAndEntropy(buffer, { maxStrings: 2500 });
-    const iocs = extractIocs(strRes.strings.map((s) => s.value).join("\n"));
-
-    await emitOutput(
-      iocs,
-      () => {
-        printBanner();
-        console.log(`${c.bold}Extracted IOCs (${iocs.totalCount} total):${c.reset}`);
-        const printList = (label: string, items: string[]) => {
-          if (items.length > 0) {
-            console.log(`  ${c.cyan}${label}:${c.reset}`);
-            for (const item of items.slice(0, 20)) console.log(`    - ${item}`);
-          }
-        };
-        printList("URLs", iocs.network.urls);
-        printList("Domains", iocs.network.domains);
-        printList("IPv4", iocs.network.ipv4);
-        printList("Webhooks", iocs.network.webhooks);
-        printList("Registry Keys", iocs.host.registryKeys);
-        printList("Mutexes", iocs.host.mutexes);
-        printList("Suspicious Paths", iocs.host.suspiciousPaths);
-        printList("BTC/ETH/XMR/SOL", [
-          ...iocs.crypto.btc,
-          ...iocs.crypto.eth,
-          ...iocs.crypto.xmr,
-          ...iocs.crypto.sol,
-        ]);
-      },
-      { json: jsonMode, outPath }
-    );
-    return;
-  }
-
-  if (cmd === "yara") {
-    const filePath = requireTarget(targetArg, cmd);
-    const buffer = await fs.readFile(filePath);
-
-    if (hasFlag(args, "--generate") || hasFlag(args, "--gen")) {
-      const bundle = triageBuffer(buffer, path.basename(filePath));
-      const ruleName = `MAA_${path.basename(filePath).replace(/[^A-Za-z0-9_]/g, "_")}`;
-      const rule = generateYaraRule({
-        ruleName,
-        severity: bundle.verdict.severity,
-        strings: bundle.strings.strings.map((s) => s.value).slice(0, 12),
-        iocs: bundle.iocs,
-        hashes: bundle.hashes,
-      });
-      await emitOutput(
-        { ruleName, rule },
-        () => {
-          console.log(rule);
-        },
-        { json: jsonMode, outPath, rawText: rule }
-      );
-      return;
-    }
-
-    const customRules = rulesPath ? await fs.readFile(path.resolve(rulesPath), "utf8") : undefined;
-    const matches = scanWithYara(buffer, customRules);
-    await emitOutput(
-      { matches },
-      () => {
-        printBanner();
-        if (matches.length === 0) {
-          console.log(`${c.green}No YARA rules matched.${c.reset}`);
-        } else {
-          for (const m of matches) {
-            console.log(`${severityColor(m.severity)}[MATCH]${c.reset} ${c.bold}${m.ruleName}${c.reset} (${m.severity})`);
-            for (const s of m.matchedStrings.slice(0, 5)) {
-              console.log(`  ${c.dim}@0x${s.offset.toString(16)}${c.reset} ${s.identifier}: ${s.matchedData}`);
-            }
-          }
-        }
-      },
-      { json: jsonMode, outPath }
-    );
-    return;
-  }
-
-  if (cmd === "sigma") {
-    const filePath = requireTarget(targetArg, cmd);
-    const buffer = await fs.readFile(filePath);
-    const bundle = triageBuffer(buffer, path.basename(filePath));
-    const rules = generateSigmaRules({
-      title: `MAA - ${bundle.sampleName}`,
-      iocs: bundle.iocs,
-      mitre: bundle.mitre,
-      antiAnalysis: bundle.antiAnalysis,
-    });
-    const combinedYaml = rules.map((r) => r.yaml).join("\n---\n");
-
-    await emitOutput(
-      { count: rules.length, rules },
-      () => {
-        if (rules.length === 0) {
-          console.log(`${c.yellow}No behavioral indicators found to generate Sigma rules.${c.reset}`);
-        } else {
-          console.log(combinedYaml);
-        }
-      },
-      { json: jsonMode, outPath, rawText: combinedYaml }
+      { json: jsonMode, outPath, rawText: result.outputUtf8 }
     );
     return;
   }
 
   if (cmd === "deobf") {
-    const filePath = requireTarget(targetArg, cmd);
+    const filePath = path.resolve(requireArg(pos[0], "<file>", cmd));
+    const langHint = getFlag(args, "--lang");
     const code = await fs.readFile(filePath, "utf8");
     const result = deobfuscateScript(
       code,
@@ -500,65 +475,6 @@ async function main(): Promise<void> {
         console.log(`\n${c.bold}Deobfuscated Output:${c.reset}\n${result.deobfuscatedText}`);
       },
       { json: jsonMode, outPath, rawText: result.deobfuscatedText }
-    );
-    return;
-  }
-
-  if (cmd === "analyze-code") {
-    const filePath = requireTarget(targetArg, cmd);
-    const code = await fs.readFile(filePath, "utf8");
-    const result = analyzeDecompiledCode(code, langHint);
-    await emitOutput(
-      result,
-      () => {
-        printBanner();
-        console.log(`${c.bold}Language:${c.reset}   ${result.language}`);
-        console.log(`${c.bold}Risk Score:${c.reset} ${result.riskScore}/100`);
-        console.log(`${c.bold}Capabilities:${c.reset} ${result.capabilities.join(", ") || "none"}`);
-        for (const f of result.findings) {
-          console.log(
-            `  ${severityColor(f.severity)}[${f.severity.toUpperCase()}]${c.reset} ${f.title}${f.mitreId ? ` (${f.mitreId})` : ""}`
-          );
-          console.log(`    ${c.dim}${f.snippet}${c.reset}`);
-        }
-      },
-      { json: jsonMode, outPath }
-    );
-    return;
-  }
-
-  if (cmd === "mitre") {
-    const filePath = requireTarget(targetArg, cmd);
-    const buffer = await fs.readFile(filePath);
-    const bundle = triageBuffer(buffer, path.basename(filePath));
-    await emitOutput(
-      bundle.mitre,
-      () => {
-        printBanner();
-        console.log(
-          `${c.bold}Primary Family:${c.reset} ${bundle.mitre.primaryFamily} (${(bundle.mitre.familyConfidence * 100).toFixed(0)}%)`
-        );
-        console.log(`${c.bold}Tactics:${c.reset}        ${bundle.mitre.tactics.join(", ") || "none"}`);
-        console.log(`${c.bold}Techniques (${bundle.mitre.techniques.length}):${c.reset}`);
-        for (const t of bundle.mitre.techniques) {
-          console.log(`  ${c.yellow}${t.id}${c.reset} ${t.name} [${t.tactic}] (conf=${t.confidence.toFixed(2)})`);
-        }
-      },
-      { json: jsonMode, outPath }
-    );
-    return;
-  }
-
-  if (cmd === "report") {
-    const filePath = requireTarget(targetArg, cmd);
-    const buffer = await fs.readFile(filePath);
-    const bundle = triageBuffer(buffer, path.basename(filePath));
-    await emitOutput(
-      bundle.verdict,
-      () => {
-        console.log(bundle.verdict.markdownReport);
-      },
-      { json: jsonMode, outPath, rawText: bundle.verdict.markdownReport }
     );
     return;
   }

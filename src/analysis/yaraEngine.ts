@@ -506,12 +506,67 @@ export interface GenerateYaraOptions {
   severity?: Severity;
   tags?: string[];
   strings?: string[];
+  hexPatterns?: string[];
+  mitre?: string[];
+  condition?: string;
   iocs?: IocBundle;
   hashes?: FileHashes;
 }
 
+export interface YaraBuildResult {
+  ruleName: string;
+  rule: string;
+  valid: boolean;
+  warnings: string[];
+  stringCount: number;
+}
+
 /**
- * Auto-generate a valid YARA rule from sample artifacts (strings, IOCs, hashes).
+ * Validate a YARA rule's syntax using the built-in YARA parser.
+ */
+export function validateYaraRule(ruleSource: string): {
+  valid: boolean;
+  warnings: string[];
+  ruleName?: string;
+  stringCount: number;
+} {
+  const warnings: string[] = [];
+  const parsed = parseYaraRules(ruleSource);
+  if (parsed.length === 0) {
+    warnings.push("Failed to parse YARA rule structure (expected `rule <name> { ... condition: ... }`).");
+    return { valid: false, warnings, stringCount: 0 };
+  }
+  const first = parsed[0];
+  if (!first.condition || first.condition.trim().length === 0) {
+    warnings.push("YARA rule is missing a condition.");
+  }
+  if (first.strings.length === 0 && !/\bfilesize\b/i.test(first.condition)) {
+    warnings.push("YARA rule has no strings/hex patterns defined.");
+  }
+  return {
+    valid: warnings.length === 0,
+    warnings,
+    ruleName: first.name,
+    stringCount: first.strings.length,
+  };
+}
+
+function normalizeHexPattern(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    return trimmed;
+  }
+  const tokens = trimmed
+    .replace(/0x/gi, "")
+    .replace(/\\x/gi, " ")
+    .trim()
+    .split(/[\s,]+/)
+    .filter(Boolean);
+  return `{ ${tokens.join(" ")} }`;
+}
+
+/**
+ * Auto-generate a valid YARA rule from sample artifacts (strings, hex patterns, IOCs, hashes).
  */
 export function generateYaraRule(options: GenerateYaraOptions): string {
   const safeName = options.ruleName.replace(/[^A-Za-z0-9_]/g, "_") || "MAA_Generated_Rule";
@@ -524,7 +579,7 @@ export function generateYaraRule(options: GenerateYaraOptions): string {
   const candidateStrings: string[] = [];
   if (options.strings) {
     for (const s of options.strings) {
-      if (s.length >= 6 && s.length <= 120) candidateStrings.push(s);
+      if (s.length >= 4 && s.length <= 240) candidateStrings.push(s);
     }
   }
   if (options.iocs) {
@@ -537,7 +592,8 @@ export function generateYaraRule(options: GenerateYaraOptions): string {
   }
 
   const uniqueStrings = Array.from(new Set(candidateStrings)).slice(0, 12);
-  if (uniqueStrings.length === 0) {
+  const uniqueHex = Array.from(new Set(options.hexPatterns ?? [])).slice(0, 8);
+  if (uniqueStrings.length === 0 && uniqueHex.length === 0) {
     uniqueStrings.push("MALWARE_PLACEHOLDER_ARTIFACT");
   }
 
@@ -549,26 +605,51 @@ export function generateYaraRule(options: GenerateYaraOptions): string {
       .replace(/\n/g, "\\n")
       .replace(/\t/g, "\\t");
 
-  const stringLines = uniqueStrings.map((s, idx) => {
-    return `    $s${idx + 1} = "${escapeYaraString(s)}" ascii wide`;
+  const stringLines: string[] = [];
+  uniqueStrings.forEach((s, idx) => {
+    stringLines.push(`    $s${idx + 1} = "${escapeYaraString(s)}" ascii wide`);
+  });
+  uniqueHex.forEach((h, idx) => {
+    stringLines.push(`    $h${idx + 1} = ${normalizeHexPattern(h)}`);
   });
 
   const hashMeta = options.hashes
     ? `\n    sha256 = "${options.hashes.sha256}"\n    md5 = "${options.hashes.md5}"`
     : "";
+  const mitreMeta =
+    options.mitre && options.mitre.length > 0
+      ? `\n    mitre = "${escapeYaraString(options.mitre.join(", "))}"`
+      : "";
 
+  const totalPatterns = uniqueStrings.length + uniqueHex.length;
   const condition =
-    uniqueStrings.length >= 3 ? "2 of ($s*)" : "any of ($s*)";
+    options.condition?.trim() ||
+    (totalPatterns >= 3 ? "2 of them" : "any of them");
 
   return `rule ${safeName}${tags} {
   meta:
     description = "${escapeYaraString(description)}"
     author = "${escapeYaraString(author)}"
-    severity = "${severity}"${hashMeta}
+    severity = "${severity}"${mitreMeta}${hashMeta}
   strings:
 ${stringLines.join("\n")}
   condition:
     ${condition}
 }
 `;
+}
+
+/**
+ * Build and validate a YARA rule from the AI's code-verified findings.
+ */
+export function buildYaraRule(options: GenerateYaraOptions): YaraBuildResult {
+  const rule = generateYaraRule(options);
+  const validation = validateYaraRule(rule);
+  return {
+    ruleName: validation.ruleName ?? (options.ruleName.replace(/[^A-Za-z0-9_]/g, "_") || "MAA_Generated_Rule"),
+    rule,
+    valid: validation.valid,
+    warnings: validation.warnings,
+    stringCount: validation.stringCount,
+  };
 }

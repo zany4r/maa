@@ -245,3 +245,128 @@ ${tags.map((t) => `  - ${formatYamlScalar(t)}`).join("\n")}
 
   return rules;
 }
+
+export interface BuildSigmaInput {
+  title: string;
+  description?: string;
+  author?: string;
+  level?: SigmaRule["level"];
+  domains?: string[];
+  ips?: string[];
+  commands?: string[];
+  registryKeys?: string[];
+  mitreTags?: string[];
+}
+
+export interface SigmaBuildResult {
+  rules: SigmaRule[];
+  valid: boolean;
+  warnings: string[];
+}
+
+/**
+ * Validate a generated Sigma YAML rule has required structural fields.
+ */
+export function validateSigmaYaml(yaml: string): { valid: boolean; warnings: string[] } {
+  const warnings: string[] = [];
+  for (const field of ["title:", "id:", "logsource:", "detection:", "condition:"]) {
+    if (!yaml.includes(field)) {
+      warnings.push(`Missing required Sigma field: ${field}`);
+    }
+  }
+  return { valid: warnings.length === 0, warnings };
+}
+
+/**
+ * Build validated Sigma YAML rules from the AI's own code-verified findings.
+ */
+export function buildSigmaFromFindings(input: BuildSigmaInput): SigmaBuildResult {
+  const mitreTechniques = (input.mitreTags ?? [])
+    .map((t) => t.replace(/^attack\./i, "").toUpperCase())
+    .filter((t) => /^T\d{4}/.test(t))
+    .map((id) => ({
+      id,
+      name: id,
+      tactic: "Execution",
+      confidence: 1.0,
+      evidence: ["Code-verified finding"],
+    }));
+
+  const iocs: IocBundle = {
+    network: {
+      urls: [],
+      domains: input.domains ?? [],
+      ipv4: input.ips ?? [],
+      ipv6: [],
+      onionUrls: [],
+      webhooks: [],
+      suspiciousUserAgents: [],
+    },
+    host: {
+      registryKeys: input.registryKeys ?? [],
+      mutexes: [],
+      suspiciousPaths: [],
+      scheduledTasks: [],
+      services: [],
+    },
+    crypto: {
+      btc: [],
+      eth: [],
+      xmr: [],
+      sol: [],
+      embeddedKeys: [],
+      xorKeys: [],
+    },
+    totalCount:
+      (input.domains?.length ?? 0) +
+      (input.ips?.length ?? 0) +
+      (input.registryKeys?.length ?? 0),
+  };
+
+  const mitre: MitreMapping | undefined =
+    mitreTechniques.length > 0
+      ? {
+          techniques: mitreTechniques,
+          tactics: ["Execution"],
+          primaryFamily: "Benign/Unknown",
+          familyConfidence: 0,
+          familyScores: {},
+        }
+      : undefined;
+
+  const rules = generateSigmaRules({
+    title: input.title,
+    description: input.description,
+    iocs,
+    mitre,
+    commandIndicators: input.commands,
+  });
+
+  // Apply custom author/level overrides if provided
+  const finalRules = rules.map((r) => {
+    let yaml = r.yaml;
+    if (input.author) {
+      yaml = yaml.replace(/^author: .*$/m, `author: ${formatYamlScalar(input.author)}`);
+    }
+    if (input.level) {
+      yaml = yaml.replace(/^level: .*$/m, `level: ${input.level}`);
+    }
+    return {
+      ...r,
+      level: input.level ?? r.level,
+      yaml,
+    };
+  });
+
+  const warnings: string[] = [];
+  for (const r of finalRules) {
+    const check = validateSigmaYaml(r.yaml);
+    warnings.push(...check.warnings);
+  }
+
+  return {
+    rules: finalRules,
+    valid: warnings.length === 0 && finalRules.length > 0,
+    warnings,
+  };
+}
