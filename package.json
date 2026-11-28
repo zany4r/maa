@@ -1,6 +1,6 @@
 {
   "name": "malware-analysis-anything",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Autonomous malware analysis, static triage, IOC/MITRE/YARA/Sigma hunting, multi-layer deobfuscation, and reverse-engineered code auditing. One CLI & MCP server.",
   "license": "MIT",
   "type": "module",
