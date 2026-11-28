@@ -202,6 +202,9 @@ function rvaToOffset(
   sections: PeSection[],
   sizeOfHeaders: number,
 ): number {
+  if (rva < 0) {
+    return -1;
+  }
   if (rva < sizeOfHeaders) {
     return rva;
   }
@@ -326,7 +329,7 @@ export function isPeBuffer(buffer: Uint8Array): boolean {
   const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
   if (view.getUint16(0, true) !== IMAGE_DOS_SIGNATURE) return false;
   const eLfanew = view.getUint32(0x3c, true);
-  if (eLfanew + 4 > buffer.length) return false;
+  if (eLfanew < 0x40 || eLfanew + 24 > buffer.length) return false;
   return view.getUint32(eLfanew, true) === IMAGE_NT_SIGNATURE;
 }
 

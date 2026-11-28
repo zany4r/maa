@@ -15,10 +15,25 @@ export interface SigmaGeneratorInput {
   commandIndicators?: string[];
 }
 
+function formatYamlScalar(value: string): string {
+  const normalized = value.replace(/[\r\n]+/g, " ").trim();
+  if (
+    normalized.length === 0 ||
+    /[:#\[\]{}&*!|>'"%@`?,\\-]/.test(normalized) ||
+    /^(?:true|false|null|yes|no|on|off)$/i.test(normalized)
+  ) {
+    return `'${normalized.replace(/'/g, "''")}'`;
+  }
+  return normalized;
+}
+
 function formatYamlList(items: string[], indent: number): string {
   const pad = " ".repeat(indent);
   return items
-    .map((item) => `${pad}- '${item.replace(/'/g, "''")}'`)
+    .map((item) => {
+      const normalized = item.replace(/[\r\n]+/g, " ");
+      return `${pad}- '${normalized.replace(/'/g, "''")}'`;
+    })
     .join("\n");
 }
 
@@ -62,25 +77,28 @@ export function generateSigmaRules(input: SigmaGeneratorInput): SigmaRule[] {
       queryDomains.push("api.telegram.org");
     }
 
+    const uniqueDomains = Array.from(new Set(queryDomains)).slice(0, 10);
+    const uniqueIps = Array.from(new Set(ips)).slice(0, 8);
+
     const selectionLines: string[] = [];
-    if (queryDomains.length > 0) {
-      selectionLines.push("    selection_domain:");
-      selectionLines.push("      DestinationHostname|contains:");
-      selectionLines.push(formatYamlList(Array.from(new Set(queryDomains)), 8));
+    if (uniqueDomains.length > 0) {
+      selectionLines.push("  selection_domain:");
+      selectionLines.push("    DestinationHostname|contains:");
+      selectionLines.push(formatYamlList(uniqueDomains, 6));
     }
-    if (ips.length > 0) {
-      selectionLines.push("    selection_ip:");
-      selectionLines.push("      DestinationIp:");
-      selectionLines.push(formatYamlList(ips.slice(0, 8), 8));
+    if (uniqueIps.length > 0) {
+      selectionLines.push("  selection_ip:");
+      selectionLines.push("    DestinationIp:");
+      selectionLines.push(formatYamlList(uniqueIps, 6));
     }
     const condParts: string[] = [];
-    if (queryDomains.length > 0) condParts.push("selection_domain");
-    if (ips.length > 0) condParts.push("selection_ip");
+    if (uniqueDomains.length > 0) condParts.push("selection_domain");
+    if (uniqueIps.length > 0) condParts.push("selection_ip");
 
-    const yaml = `title: ${title}
+    const yaml = `title: ${formatYamlScalar(title)}
 id: ${id}
 status: experimental
-description: ${description}
+description: ${formatYamlScalar(description)}
 author: Malware Analysis Anything (MAA)
 logsource:
   category: network_connection
@@ -92,7 +110,7 @@ falsepositives:
   - Legitimate administrative or developer traffic to shared cloud endpoints
 level: ${level}
 tags:
-${tags.map((t) => `  - ${t}`).join("\n")}
+${tags.map((t) => `  - ${formatYamlScalar(t)}`).join("\n")}
 `;
 
     rules.push({
@@ -104,11 +122,11 @@ ${tags.map((t) => `  - ${t}`).join("\n")}
       tags,
       logsource: { category: "network_connection", product: "windows" },
       detection: {
-        ...(queryDomains.length > 0
-          ? { selection_domain: { "DestinationHostname|contains": queryDomains } }
+        ...(uniqueDomains.length > 0
+          ? { selection_domain: { "DestinationHostname|contains": uniqueDomains } }
           : {}),
-        ...(ips.length > 0
-          ? { selection_ip: { DestinationIp: ips.slice(0, 8) } }
+        ...(uniqueIps.length > 0
+          ? { selection_ip: { DestinationIp: uniqueIps } }
           : {}),
         condition: condParts.join(" or "),
       },
@@ -124,10 +142,10 @@ ${tags.map((t) => `  - ${t}`).join("\n")}
     const description =
       "Detects registry modifications matching observed persistence artifacts.";
     const targetObjects = regKeys.slice(0, 8);
-    const yaml = `title: ${title}
+    const yaml = `title: ${formatYamlScalar(title)}
 id: ${id}
 status: experimental
-description: ${description}
+description: ${formatYamlScalar(description)}
 author: Malware Analysis Anything (MAA)
 logsource:
   category: registry_set
@@ -141,7 +159,7 @@ falsepositives:
   - Authorized software installers
 level: high
 tags:
-${tags.map((t) => `  - ${t}`).join("\n")}
+${tags.map((t) => `  - ${formatYamlScalar(t)}`).join("\n")}
 `;
 
     rules.push({
@@ -189,10 +207,10 @@ ${tags.map((t) => `  - ${t}`).join("\n")}
         ? "critical"
         : "medium";
 
-    const yaml = `title: ${title}
+    const yaml = `title: ${formatYamlScalar(title)}
 id: ${id}
 status: experimental
-description: ${description}
+description: ${formatYamlScalar(description)}
 author: Malware Analysis Anything (MAA)
 logsource:
   category: process_creation
@@ -206,7 +224,7 @@ falsepositives:
   - Administrative scripts or maintenance tasks
 level: ${level}
 tags:
-${tags.map((t) => `  - ${t}`).join("\n")}
+${tags.map((t) => `  - ${formatYamlScalar(t)}`).join("\n")}
 `;
 
     rules.push({

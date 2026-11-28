@@ -1,8 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
   "name": "malware-analysis-anything",
-  "description": "Autonomous malware analysis, static binary/archive triage, IOC/MITRE/YARA/Sigma hunting, multi-layer deobfuscation, and reverse-engineered code auditing.",
+  "description": "Autonomous malware analysis, static triage, IOC/MITRE/YARA/Sigma hunting, multi-layer deobfuscation, and reverse-engineered code auditing.",
   "version": "1.0.0",
+  "repository": {
+    "url": "https://github.com/zany4r/maa",
+    "source": "github"
+  },
   "packages": [
     {
       "registryType": "npm",

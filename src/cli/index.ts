@@ -12,6 +12,7 @@ import { inspectArchiveAndScript, scanShellcode } from "../engines/static/archiv
 import { analyzeStringsAndEntropy } from "../engines/static/stringsAndEntropy.js";
 import { startMcpServer, triageBuffer } from "../mcp/server.js";
 import type { Severity } from "../types/index.js";
+import { runSetup } from "./setup.js";
 
 const USE_COLOR = process.stdout.isTTY !== false && !process.env.NO_COLOR;
 const c = {
@@ -63,6 +64,7 @@ function printHelp(): void {
   maa mitre <file> [options]         Map behaviors/APIs to MITRE ATT&CK & classify family
   maa report <file> [options]        Generate full analyst Markdown report (+ YARA/Sigma)
   maa engines [--json]               Check installed RE/malware engines & built-in fallback
+  maa setup [options]                Auto-detect & register maa in installed MCP clients
   maa mcp                            Start the stdio Model Context Protocol (MCP) server
 
 ${c.bold}OPTIONS:${c.reset}
@@ -71,15 +73,25 @@ ${c.bold}OPTIONS:${c.reset}
   --rules <path>         Custom YARA rule file for 'yara' or 'scan'
   --generate             Generate a new YARA rule from the target sample ('yara' command)
   --lang <language>      Language hint for 'deobf' or 'analyze-code'
+  --client <name>        Target specific MCP client(s) for 'setup' (or 'all')
+  -y, --yes              Apply 'setup' changes without interactive confirmation
+  --dry-run              Preview 'setup' config diff without modifying any files
+  --local                Register local 'node dist/mcp/server.js' instead of npx in 'setup'
   -h, --help             Show this help message
   -v, --version          Show version
 `);
 }
 
 function getFlag(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  if (idx !== -1 && idx + 1 < args.length) {
-    return args[idx + 1];
+  const prefix = `${flag}=`;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === flag && i + 1 < args.length) {
+      return args[i + 1];
+    }
+    if (arg.startsWith(prefix)) {
+      return arg.slice(prefix.length);
+    }
   }
   return undefined;
 }
@@ -91,7 +103,7 @@ function hasFlag(args: string[], flag: string): boolean {
 function getPositionalTarget(args: string[]): string | undefined {
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--out" || arg === "--rules" || arg === "--lang") {
+    if (arg === "--out" || arg === "--rules" || arg === "--lang" || arg === "--client") {
       i++;
       continue;
     }
@@ -155,6 +167,21 @@ async function main(): Promise<void> {
 
   if (cmd === "mcp") {
     await startMcpServer();
+    return;
+  }
+
+  if (cmd === "setup") {
+    await runSetup(
+      {
+        client: getFlag(args, "--client"),
+        yes: hasFlag(args, "--yes") || hasFlag(args, "-y"),
+        dryRun: hasFlag(args, "--dry-run"),
+        local: hasFlag(args, "--local"),
+        json: jsonMode,
+      },
+      c,
+      printBanner
+    );
     return;
   }
 

@@ -24,7 +24,16 @@
     "dev": "tsc -w -p tsconfig.json",
     "pretest": "npm run build && tsc -p tsconfig.test.json",
     "test": "node --test dist/tests/*.test.js",
-    "start:mcp": "node dist/mcp/server.js"
+    "start:mcp": "node dist/mcp/server.js",
+    "prepublishOnly": "npm run build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zany4r/maa.git"
+  },
+  "homepage": "https://github.com/zany4r/maa#readme",
+  "bugs": {
+    "url": "https://github.com/zany4r/maa/issues"
   },
   "keywords": [
     "malware-analysis-anything",

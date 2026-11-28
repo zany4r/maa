@@ -136,13 +136,25 @@ export function scanShellcode(buffer: Uint8Array): ShellcodeFinding[] {
       description: "x86 NtDisplayString egg-hunter loop (OR DX,0x0FFF; INT 0x2E)",
       confidence: 0.98,
     },
-    {
-      kind: "egghunter_scas",
-      bytes: [0xaf, 0x75],
-      description: "SCASD egg-tag comparison sequence",
-      confidence: 0.65,
-    },
   ];
+
+  // Double SCASD egg-tag comparison (af 75 <disp> af 75)
+  for (let i = 0; i <= buffer.length - 5 && findings.length < 64; i++) {
+    if (
+      buffer[i] === 0xaf &&
+      buffer[i + 1] === 0x75 &&
+      buffer[i + 3] === 0xaf &&
+      buffer[i + 4] === 0x75
+    ) {
+      findings.push({
+        offset: i,
+        kind: "egghunter_scas",
+        description: "Double SCASD egg-tag comparison sequence",
+        confidence: 0.8,
+        snippetHex: toHexSnippet(buffer, i, 16),
+      });
+    }
+  }
 
   for (const sig of sigs) {
     const pat = sig.bytes;

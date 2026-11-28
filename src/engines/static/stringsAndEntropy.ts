@@ -28,7 +28,7 @@ const PACKER_RULES: Array<{
     confidence: 0.95,
     markers: ["MEI\x0c\x0b\x0a\x0b\x0e", "PYZ-00.pyz", "pyi-windows-manifest-filename", "_MEIPASS"],
   },
-  { name: "MPRESS", confidence: 0.9, markers: [".MPRESS1", ".MPRESS2", "MPRESS"] },
+  { name: "MPRESS", confidence: 0.9, markers: [".MPRESS1", ".MPRESS2", "MPRESS1", "MPRESS2"] },
   { name: "NSIS Installer", confidence: 0.85, markers: ["NullsoftInst", "Nullsoft.NSIS"] },
   { name: "Inno Setup", confidence: 0.85, markers: ["Inno Setup", "InnoSetupLdrWindow"] },
   { name: "ConfuserEx (.NET)", confidence: 0.85, markers: ["ConfuserEx", "Confuser.Core"] },
@@ -45,7 +45,8 @@ function isPrintableAscii(b: number): boolean {
 function categorizeString(val: string): string {
   const lower = val.toLowerCase();
   if (/^https?:\/\/|^wss?:\/\/|^ftp:\/\//i.test(val)) return "url";
-  if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/.test(val)) return "ip";
+  const ipMatch = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::\d+)?$/.exec(val);
+  if (ipMatch && [1, 2, 3, 4].every((i) => Number(ipMatch[i]) <= 255)) return "ip";
   if (/^(?:hkey_|hkcu\\|hklm\\|software\\|system\\currentcontrolset)/i.test(val)) return "registry";
   if (/^[a-z]:\\|^\/(?:etc|tmp|var|usr|bin|dev|proc)\//i.test(val) || /%appdata%|%temp%|%localappdata%/i.test(val)) {
     return "path";
@@ -213,7 +214,7 @@ function detectStackStrings(buffer: Uint8Array, strings: ExtractedString[]): str
 
 function detectBase64Blobs(strings: ExtractedString[]): Base64Blob[] {
   const blobs: Base64Blob[] = [];
-  const b64Re = /\b([A-Za-z0-9+/]{24,}={0,2})\b/g;
+  const b64Re = /(?<![A-Za-z0-9+/])([A-Za-z0-9+/]{24,}={0,2})(?![A-Za-z0-9+/=])/g;
 
   for (const s of strings) {
     let m: RegExpExecArray | null;

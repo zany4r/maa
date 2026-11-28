@@ -133,9 +133,28 @@ rule AMSI_ETW_Bypass_Indicators : evasion bypass {
 }
 `;
 
+function parseQuotedStringEnd(rhs: string): number {
+  let escaped = false;
+  for (let i = 1; i < rhs.length; i++) {
+    const ch = rhs[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      return i;
+    }
+  }
+  return -1;
+}
+
 function parseYaraRules(source: string): ParsedYaraRule[] {
   const rules: ParsedYaraRule[] = [];
-  const ruleRe = /rule\s+([A-Za-z0-9_]+)(?:\s*:\s*([^{]+))?\s*\{([\s\S]*?)\n\}/g;
+  const ruleRe = /rule\s+([A-Za-z0-9_]+)(?:\s*:\s*([^{]+))?\s*\{([\s\S]*?)\n\s*\}/g;
   let match: RegExpExecArray | null;
 
   while ((match = ruleRe.exec(source)) !== null) {
@@ -174,8 +193,12 @@ function parseYaraRules(source: string): ParsedYaraRule[] {
         const id = sm[1];
         const rhs = sm[2].trim();
         if (rhs.startsWith('"')) {
-          const endQuote = rhs.lastIndexOf('"');
-          const literal = rhs.slice(1, endQuote).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+          const endQuote = parseQuotedStringEnd(rhs);
+          if (endQuote <= 0) continue;
+          const literal = rhs
+            .slice(1, endQuote)
+            .replace(/\\"/g, '"')
+            .replace(/\\\\/g, "\\");
           const mods = rhs.slice(endQuote + 1).toLowerCase();
           strings.push({
             id,
@@ -243,14 +266,43 @@ function findStringMatches(
       }
     }
     if (strDef.wide && hits.length === 0) {
-      const wideBuf = Buffer.from(strDef.raw, "utf16le");
-      const idx = buf.indexOf(wideBuf);
-      if (idx !== -1) {
-        hits.push({
-          identifier: strDef.id,
-          offset: idx,
-          matchedData: strDef.raw,
-        });
+      if (!strDef.nocase) {
+        const wideBuf = Buffer.from(strDef.raw, "utf16le");
+        const idx = buf.indexOf(wideBuf);
+        if (idx !== -1) {
+          hits.push({
+            identifier: strDef.id,
+            offset: idx,
+            matchedData: strDef.raw,
+          });
+        }
+      } else {
+        const lowerBuf = Buffer.from(strDef.raw.toLowerCase(), "utf16le");
+        const upperBuf = Buffer.from(strDef.raw.toUpperCase(), "utf16le");
+        const byteLen = lowerBuf.length;
+        if (byteLen > 0 && byteLen === upperBuf.length && buf.length >= byteLen) {
+          for (let i = 0; i <= buf.length - byteLen; i++) {
+            let matched = true;
+            for (let k = 0; k < byteLen; k += 2) {
+              const b0 = buf[i + k];
+              const b1 = buf[i + k + 1];
+              const matchLower = b0 === lowerBuf[k] && b1 === lowerBuf[k + 1];
+              const matchUpper = b0 === upperBuf[k] && b1 === upperBuf[k + 1];
+              if (!matchLower && !matchUpper) {
+                matched = false;
+                break;
+              }
+            }
+            if (matched) {
+              hits.push({
+                identifier: strDef.id,
+                offset: i,
+                matchedData: buf.subarray(i, i + byteLen).toString("utf16le"),
+              });
+              break;
+            }
+          }
+        }
       }
     }
   } else if (strDef.kind === "regex") {
@@ -296,13 +348,63 @@ function findStringMatches(
   return hits;
 }
 
+function splitTopLevelBoolean(cond: string, op: "and" | "or"): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  const target = ` ${op} `;
+  const lower = cond.toLowerCase();
+
+  for (let i = 0; i < cond.length; i++) {
+    if (cond[i] === "(") depth++;
+    else if (cond[i] === ")" && depth > 0) depth--;
+    else if (depth === 0 && lower.startsWith(target, i)) {
+      parts.push(cond.slice(start, i));
+      i += target.length - 1;
+      start = i + 1;
+    }
+  }
+  parts.push(cond.slice(start));
+  return parts;
+}
+
+function stripOuterParens(cond: string): string {
+  let s = cond.trim();
+  while (s.startsWith("(") && s.endsWith(")")) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < s.length - 1; i++) {
+      if (s[i] === "(") depth++;
+      else if (s[i] === ")") depth--;
+      if (depth === 0) {
+        wrapsAll = false;
+        break;
+      }
+    }
+    if (!wrapsAll) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
 function evaluateCondition(
   condition: string,
   matchedIds: Set<string>,
   allIds: string[],
   buf: Buffer
 ): boolean {
-  const cond = condition.trim();
+  const cond = stripOuterParens(condition);
+
+  // Split top-level 'or' before 'and' so 'and' binds tighter than 'or'
+  const orParts = splitTopLevelBoolean(cond, "or");
+  if (orParts.length > 1) {
+    return orParts.some((part) => evaluateCondition(part, matchedIds, allIds, buf));
+  }
+
+  const andParts = splitTopLevelBoolean(cond, "and");
+  if (andParts.length > 1) {
+    return andParts.every((part) => evaluateCondition(part, matchedIds, allIds, buf));
+  }
 
   if (cond === "all of them") {
     return allIds.length > 0 && allIds.every((id) => matchedIds.has(id));
@@ -313,18 +415,6 @@ function evaluateCondition(
   const nOfThem = /^(\d+)\s+of\s+them$/i.exec(cond);
   if (nOfThem) {
     return matchedIds.size >= Number(nOfThem[1]);
-  }
-
-  // Handle "any of ($b*) and any of ($w*)" or single "any of ($x*)"
-  if (cond.includes(" and ")) {
-    return cond
-      .split(/\s+and\s+/i)
-      .every((part) => evaluateCondition(part, matchedIds, allIds, buf));
-  }
-  if (cond.includes(" or ")) {
-    return cond
-      .split(/\s+or\s+/i)
-      .some((part) => evaluateCondition(part, matchedIds, allIds, buf));
   }
 
   const anyPrefix = /^any\s+of\s+\((\$[A-Za-z0-9_]+)\*\)$/i.exec(cond);
@@ -451,9 +541,16 @@ export function generateYaraRule(options: GenerateYaraOptions): string {
     uniqueStrings.push("MALWARE_PLACEHOLDER_ARTIFACT");
   }
 
+  const escapeYaraString = (val: string): string =>
+    val
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n")
+      .replace(/\t/g, "\\t");
+
   const stringLines = uniqueStrings.map((s, idx) => {
-    const escaped = s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-    return `    $s${idx + 1} = "${escaped}" ascii wide`;
+    return `    $s${idx + 1} = "${escapeYaraString(s)}" ascii wide`;
   });
 
   const hashMeta = options.hashes
@@ -465,8 +562,8 @@ export function generateYaraRule(options: GenerateYaraOptions): string {
 
   return `rule ${safeName}${tags} {
   meta:
-    description = "${description.replace(/"/g, '\\"')}"
-    author = "${author.replace(/"/g, '\\"')}"
+    description = "${escapeYaraString(description)}"
+    author = "${escapeYaraString(author)}"
     severity = "${severity}"${hashMeta}
   strings:
 ${stringLines.join("\n")}

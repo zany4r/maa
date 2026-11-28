@@ -1,0 +1,19 @@
+title: 'MAA - payload.ps1 - Suspicious Process Execution'
+id: da66221e-d708-480f-8d09-a629ddd81e36
+status: experimental
+description: 'Detects suspicious command-line patterns associated with analyzed sample.'
+author: Malware Analysis Anything (MAA)
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|contains:
+      - '-EncodedCommand'
+  condition: selection
+falsepositives:
+  - Administrative scripts or maintenance tasks
+level: medium
+tags:
+  - attack.execution
+  - attack.t1059

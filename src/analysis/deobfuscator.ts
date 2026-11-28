@@ -123,37 +123,33 @@ function deobfuscatePowerShellPass(text: string): {
     }
   }
 
-  // 3. Backtick removal
-  if (/`[a-zA-Z]/.test(text)) {
-    const stripped = text.replace(/`([a-zA-Z0-9])/g, "$1");
-    if (stripped !== text) {
-      return {
-        output: stripped,
-        technique: "PowerShell Backtick Stripping",
-        summary: "Removed obfuscation backticks from identifiers and commands.",
-      };
-    }
+  // 3. Backtick removal (preserve real PS escapes like `n, `r, `t, `0, `a, `b, `f, `v)
+  const backtickStripped = text.replace(/`([A-Zcd-mo-qsuw-z1-9])/g, "$1");
+  if (backtickStripped !== text) {
+    return {
+      output: backtickStripped,
+      technique: "PowerShell Backtick Stripping",
+      summary: "Removed obfuscation backticks from identifiers and commands.",
+    };
   }
 
   // 4. [char] arrays or [char]N concatenation
   const charArrayRe = /\[char\[\]\]\s*\(\s*([\d,\s]+)\s*\)/gi;
-  if (charArrayRe.test(text)) {
-    const replaced = text.replace(charArrayRe, (_, nums: string) => {
-      const chars = nums
-        .split(",")
-        .map((n) => Number(n.trim()))
-        .filter((n) => n >= 9 && n <= 126)
-        .map((n) => String.fromCharCode(n))
-        .join("");
-      return `"${chars}"`;
-    });
-    if (replaced !== text) {
-      return {
-        output: replaced,
-        technique: "PowerShell Char Array Reconstruction",
-        summary: "Reconstructed [char[]] integer arrays into strings.",
-      };
-    }
+  const charReplaced = text.replace(charArrayRe, (_, nums: string) => {
+    const chars = nums
+      .split(",")
+      .map((n) => Number(n.trim()))
+      .filter((n) => n >= 9 && n <= 126)
+      .map((n) => String.fromCharCode(n))
+      .join("");
+    return `"${chars}"`;
+  });
+  if (charReplaced !== text) {
+    return {
+      output: charReplaced,
+      technique: "PowerShell Char Array Reconstruction",
+      summary: "Reconstructed [char[]] integer arrays into strings.",
+    };
   }
 
   // 5. String concatenation 'a'+'b' or "a"+"b"
@@ -268,8 +264,9 @@ function deobfuscateJsPass(text: string): {
     }
   }
 
-  // 2. String.fromCharCode(...)
-  const fromCharRe = /String\.fromCharCode\s*\(\s*([\d,\s]+)\s*\)/;
+  // 2. String.fromCharCode(...) (supports decimal and 0x hex char codes)
+  const fromCharRe =
+    /String\.fromCharCode\s*\(\s*((?:0x[0-9a-fA-F]+|\d+)(?:\s*,\s*(?:0x[0-9a-fA-F]+|\d+))*)\s*\)/;
   const charMatch = fromCharRe.exec(text);
   if (charMatch) {
     const decoded = charMatch[1]
