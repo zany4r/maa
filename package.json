@@ -1,12 +1,12 @@
 {
   "name": "malware-analysis-anything",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "Autonomous malware analysis, static triage, IOC/MITRE/YARA/Sigma hunting, multi-layer deobfuscation, and reverse-engineered code auditing. One CLI & MCP server.",
   "license": "MIT",
   "type": "module",
   "bin": {
     "maa": "dist/cli/index.js",
-    "malware-analysis-anything": "dist/cli/index.js"
+    "malware-analysis-anything": "./dist/cli/index.js"
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
