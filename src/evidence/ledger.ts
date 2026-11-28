@@ -6,6 +6,7 @@ import type {
   EvidenceKind,
   EvidenceRecord,
   FileHashes,
+  ReaEvidenceV2,
   SampleFormat,
   SampleSession,
 } from "../types/index.js";
@@ -69,6 +70,19 @@ export interface RecordEvidenceInput<T = unknown> {
   unknown?: string[];
   data?: T;
   hashes?: FileHashes;
+}
+
+export interface IngestReaEvidenceInput<T = Record<string, unknown>> {
+  sample_id: string;
+  parent_evidence_id: string | null;
+  rea_evidence: ReaEvidenceV2<T>;
+  provider?: string;
+  kind?: EvidenceKind;
+  epistemic_tier?: EpistemicTier;
+  summary?: string;
+  confidence?: number;
+  inferred?: Record<string, unknown>;
+  unknown?: string[];
 }
 
 /**
@@ -140,6 +154,43 @@ export class EvidenceLedger {
       session.updated_at = record.timestamp;
     }
     return record;
+  }
+
+  /**
+   * Merge REA Evidence v2 output (evidence_id + normalized_result) into the ledger
+   * under Observed/Inferred/Unknown separation while preserving parent_evidence_id lineage.
+   */
+  ingestReaEvidence<T = Record<string, unknown>>(
+    input: IngestReaEvidenceInput<T>,
+  ): EvidenceRecord<ReaEvidenceV2<T>> {
+    const providerLabel = input.provider ?? "rea";
+    const unknownList = [
+      ...(input.unknown ?? []),
+      ...(input.rea_evidence.raw_result === null
+        ? ["REA raw_result was null; only normalized_result was provided."]
+        : []),
+    ];
+
+    return this.recordEvidence<ReaEvidenceV2<T>>({
+      sample_id: input.sample_id,
+      parent_evidence_id: input.parent_evidence_id,
+      kind: input.kind ?? "external_tool",
+      epistemic_tier: input.epistemic_tier ?? "observed",
+      source: `rea:${providerLabel}`,
+      summary:
+        input.summary ??
+        `Ingested REA evidence ${input.rea_evidence.evidence_id} via ${providerLabel}`,
+      confidence: input.confidence ?? 0.95,
+      observed: {
+        rea_evidence_id: input.rea_evidence.evidence_id,
+        provider: providerLabel,
+        normalized_result: input.rea_evidence.normalized_result,
+        analysis_profile: input.rea_evidence.analysis_profile,
+      },
+      inferred: input.inferred ?? {},
+      unknown: unknownList,
+      data: input.rea_evidence,
+    });
   }
 
   private recordEvidenceInternal<T = unknown>(

@@ -5,11 +5,17 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { EngineStatus } from "../types/index.js";
+import { EngineStatus, ReaInvokeOptions, ReaProviderStatus } from "../types/index.js";
+import {
+  checkReaStatus,
+  isSupportedReaNodeVersion,
+  resolveReaCommand,
+} from "./reaBridge.js";
 
 const execFileAsync = promisify(execFile);
 
 export interface EnginesReport {
+  rea: EngineStatus;
   builtin: EngineStatus;
   ghidra: EngineStatus;
   idaPro: EngineStatus;
@@ -19,6 +25,8 @@ export interface EnginesReport {
   floss: EngineStatus;
   diec: EngineStatus;
   java: EngineStatus;
+  primaryEngine: "rea" | "builtin";
+  reaProviders: ReaProviderStatus[];
   summary: {
     total: number;
     availableCount: number;
@@ -234,6 +242,78 @@ export function discoverEngines(): EnginesReport {
   );
   const javaPath = whichCmd(process.platform === "win32" ? "java.exe" : "java");
 
+  const reaCmd = resolveReaCommand();
+  const nodeSupported = isSupportedReaNodeVersion(process.version);
+  const reaDetected = (!reaCmd.viaNpx || Boolean(process.env.MAA_REA_BIN)) && nodeSupported;
+
+  const inferredReaProviders: ReaProviderStatus[] = [
+    {
+      id: "ida",
+      name: "IDA Pro",
+      available: Boolean(idaPath || process.env.IDA_MCP_URL),
+    },
+    {
+      id: "ghidra",
+      name: "Ghidra",
+      available: Boolean(ghidraHeadless),
+    },
+    {
+      id: "hopper",
+      name: "Hopper",
+      available: Boolean(whichCmd("hopper")),
+    },
+    {
+      id: "kuna",
+      name: "Kuna",
+      available: Boolean(whichCmd("kuna")),
+    },
+    {
+      id: "rizin",
+      name: "Rizin",
+      available: Boolean(rizinPath),
+    },
+    {
+      id: "jadx",
+      name: "JADX",
+      available: Boolean(jadxPath),
+    },
+    {
+      id: "frida",
+      name: "Frida",
+      available: Boolean(whichCmd(process.platform === "win32" ? "frida.exe" : "frida")),
+    },
+    {
+      id: "javascript",
+      name: "JavaScript / Electron",
+      available: true,
+    },
+  ];
+
+  const rea: EngineStatus = {
+    name: "REA (Reverse Engineer Anything)",
+    available: reaDetected,
+    kind: "external",
+    path: reaCmd.displayPath,
+    capabilities: [
+      "unified-re-orchestration",
+      "binary-overview",
+      "decompile-procedure",
+      "xrefs-trace",
+      "javascript-electron-asar",
+      "managed-dotnet-inspection",
+      "evidence-v2",
+    ],
+    providers: inferredReaProviders,
+    notes: reaDetected
+      ? "Primary unified RE engine ready (providers: IDA Pro, Ghidra, Hopper, Kuna, Rizin, JADX, Frida, JavaScript/Electron)."
+      : !nodeSupported
+        ? `REA requires Node.js ^22.23.4 || ^24.22.1 || >=26.12.1 (current: ${process.version}). Built-in static engine active as pre-filter/fallback.`
+        : "REA CLI not on PATH (can run via npx -y rea-agents@latest or set MAA_REA_BIN). Built-in static engine active as pre-filter/fallback.",
+    hint: !nodeSupported
+      ? `Upgrade Node.js to >=22.23.4 (22.x), >=24.22.1 (24.x), or >=26.12.1, or set MAA_REA_BIN.`
+      : undefined,
+  };
+
   const builtin: EngineStatus = {
     name: "MAA Built-in Universal Engine",
     available: true,
@@ -251,7 +331,7 @@ export function discoverEngines(): EnginesReport {
       "decompiled-code-hunting",
       "shellcode-heuristics",
     ],
-    notes: "Zero-dependency static malware analysis engine always active as primary or fallback.",
+    notes: "Lightweight pure-TS static pre-filter & fallback engine always active.",
   };
 
   const ghidra: EngineStatus = {
@@ -344,10 +424,11 @@ export function discoverEngines(): EnginesReport {
     notes: javaPath ? "Java runtime available." : "Not detected (needed only for Ghidra/JADX).",
   };
 
-  const externals = [ghidra, idaPro, jadx, rizin, yara, floss, diec, java];
+  const externals = [rea, ghidra, idaPro, jadx, rizin, yara, floss, diec, java];
   const externalAvailableCount = externals.filter((e) => e.available).length;
 
   return {
+    rea,
     builtin,
     ghidra,
     idaPro,
@@ -357,11 +438,68 @@ export function discoverEngines(): EnginesReport {
     floss,
     diec,
     java,
+    primaryEngine: rea.available ? "rea" : "builtin",
+    reaProviders: inferredReaProviders,
     summary: {
       total: externals.length + 1,
       availableCount: externalAvailableCount + 1,
       externalAvailableCount,
-      fallbackActive: externalAvailableCount === 0,
+      fallbackActive: !rea.available && externalAvailableCount === 0,
+    },
+  };
+}
+
+/**
+ * Asynchronous engine discovery that queries `rea providers --json` live
+ * so REA's exact provider readiness and any Node/runtime diagnostic hints are surfaced.
+ */
+export async function discoverEnginesWithRea(
+  opts: ReaInvokeOptions = {}
+): Promise<EnginesReport> {
+  const base = discoverEngines();
+  const reaStatus = await checkReaStatus(opts);
+
+  const providers =
+    reaStatus.providers.length > 0 ? reaStatus.providers : base.reaProviders;
+
+  const readyNames = providers
+    .filter((p) => p.available)
+    .map((p) => p.name ?? p.id);
+
+  const rea: EngineStatus = {
+    ...base.rea,
+    available: reaStatus.available,
+    path: reaStatus.command ?? base.rea.path,
+    providers,
+    notes: reaStatus.available
+      ? `Primary unified RE engine ready (active providers: ${readyNames.length > 0 ? readyNames.join(", ") : "none reported"}).`
+      : reaStatus.error ?? base.rea.notes,
+    hint: reaStatus.hint ?? base.rea.hint,
+  };
+
+  const externals = [
+    rea,
+    base.ghidra,
+    base.idaPro,
+    base.jadx,
+    base.rizin,
+    base.yara,
+    base.floss,
+    base.diec,
+    base.java,
+  ];
+  const externalAvailableCount = externals.filter((e) => e.available).length;
+
+  return {
+    ...base,
+    rea,
+    primaryEngine: rea.available ? "rea" : "builtin",
+    reaProviders: providers,
+    summary: {
+      total: externals.length + 1,
+      availableCount: externalAvailableCount + 1,
+      externalAvailableCount,
+      fallbackActive: !rea.available && externalAvailableCount === 0,
     },
   };
 }
@@ -369,6 +507,7 @@ export function discoverEngines(): EnginesReport {
 export function listEngineStatuses(): EngineStatus[] {
   const report = discoverEngines();
   return [
+    report.rea,
     report.builtin,
     report.ghidra,
     report.idaPro,

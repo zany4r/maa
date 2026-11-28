@@ -7,10 +7,10 @@ import { deobfuscateScript } from "../analysis/deobfuscator.js";
 import { extractIocs } from "../analysis/iocExtractor.js";
 import { generateSigmaRules } from "../analysis/sigmaGenerator.js";
 import { generateYaraRule, scanWithYara } from "../analysis/yaraEngine.js";
-import { discoverEngines } from "../bridges/engineManager.js";
+import { discoverEnginesWithRea } from "../bridges/engineManager.js";
 import { inspectArchiveAndScript, scanShellcode } from "../engines/static/archiveAndScript.js";
 import { analyzeStringsAndEntropy } from "../engines/static/stringsAndEntropy.js";
-import { startMcpServer, triageBuffer } from "../mcp/server.js";
+import { auditSample, startMcpServer, triageBuffer } from "../mcp/server.js";
 import type { Severity } from "../types/index.js";
 import { runSetup } from "./setup.js";
 
@@ -44,17 +44,18 @@ function severityColor(sev: Severity): string {
 
 function printBanner(): void {
   console.log(
-    `${c.cyan}${c.bold}Malware Analysis Anything (maa)${c.reset} ${c.dim}v1.0.0${c.reset}`
+    `${c.cyan}${c.bold}Malware Analysis Anything (maa)${c.reset} ${c.dim}v1.0.3${c.reset}`
   );
   console.log(
-    `${c.dim}Static-first, evidence-backed malware triage, deobfuscation, YARA/Sigma & MITRE ATT&CK.${c.reset}\n`
+    `${c.dim}REA-powered, code-first malware auditing, deobfuscation, YARA/Sigma & MITRE ATT&CK.${c.reset}\n`
   );
 }
 
 function printHelp(): void {
   printBanner();
   console.log(`${c.bold}USAGE:${c.reset}
-  maa triage <file> [options]        Full static triage (PE/ELF/Mach-O, IOCs, YARA, MITRE, Verdict)
+  maa audit <file> [options]         REA-first deep code audit (CODE_VERIFIED verdict, chains, IOCs, YARA, Sigma)
+  maa triage <file> [options]        Fast static surface triage (PE/ELF/Mach-O, IOCs, YARA, MITRE)
   maa scan <file> [options]          Scan with YARA, anti-analysis, archive & shellcode hunters
   maa iocs <file> [options]          Extract Network, Host, and Crypto IOCs
   maa yara <file> [options]          Scan with built-in/custom YARA rules (or --generate)
@@ -63,11 +64,13 @@ function printHelp(): void {
   maa analyze-code <file> [options]  Analyze decompiled C/C++/C#/JS/Py/Go/Rust for malware routines
   maa mitre <file> [options]         Map behaviors/APIs to MITRE ATT&CK & classify family
   maa report <file> [options]        Generate full analyst Markdown report (+ YARA/Sigma)
-  maa engines [--json]               Check installed RE/malware engines & built-in fallback
+  maa engines [--json]               Check REA, active RE providers (IDA/Ghidra/Hopper/Rizin/JS) & tools
   maa setup [options]                Auto-detect & register maa in installed MCP clients
   maa mcp                            Start the stdio Model Context Protocol (MCP) server
 
 ${c.bold}OPTIONS:${c.reset}
+  --provider <name>      Preferred REA provider for 'audit' (idapro, ghidra, hopper, rizin, js)
+  --max-decompile <n>    Max suspicious procedures to decompile in 'audit' (default: 5)
   --json                 Emit machine-readable JSON output
   --out <path>           Write output (JSON, Markdown, YARA, or Sigma) to a file
   --rules <path>         Custom YARA rule file for 'yara' or 'scan'
@@ -103,7 +106,14 @@ function hasFlag(args: string[], flag: string): boolean {
 function getPositionalTarget(args: string[]): string | undefined {
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--out" || arg === "--rules" || arg === "--lang" || arg === "--client") {
+    if (
+      arg === "--out" ||
+      arg === "--rules" ||
+      arg === "--lang" ||
+      arg === "--client" ||
+      arg === "--provider" ||
+      arg === "--max-decompile"
+    ) {
       i++;
       continue;
     }
@@ -186,12 +196,35 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "engines") {
-    const report = discoverEngines();
+    const report = await discoverEnginesWithRea();
     await emitOutput(
       report,
       () => {
         printBanner();
-        console.log(`${c.bold}Engine Discovery:${c.reset}`);
+        console.log(`${c.bold}Primary Reverse Engineering Engine (REA):${c.reset}`);
+        const reaBadge = report.rea.available
+          ? `${c.green}[READY]${c.reset}`
+          : `${c.yellow}[UNAVAILABLE]${c.reset}`;
+        const reaLoc = report.rea.path ? ` -> ${c.cyan}${report.rea.path}${c.reset}` : "";
+        console.log(`  ${reaBadge} ${c.bold}${report.rea.name}${c.reset}${reaLoc}`);
+        if (report.rea.notes) {
+          console.log(`    ${c.dim}${report.rea.notes}${c.reset}`);
+        }
+        if (report.rea.hint) {
+          console.log(`    ${c.yellow}Hint:${c.reset} ${report.rea.hint}`);
+        }
+        if (report.reaProviders.length > 0) {
+          console.log(`\n${c.bold}REA Providers:${c.reset}`);
+          for (const p of report.reaProviders) {
+            const pBadge = p.available
+              ? `${c.green}[ACTIVE]${c.reset}`
+              : `${c.dim}[INACTIVE]${c.reset}`;
+            const pVer = p.version ? ` ${c.dim}(${p.version})${c.reset}` : "";
+            console.log(`  ${pBadge} ${c.bold}${p.name ?? p.id}${c.reset}${pVer}`);
+          }
+        }
+
+        console.log(`\n${c.bold}Local & Fallback Engines:${c.reset}`);
         const entries = [
           report.builtin,
           report.ghidra,
@@ -212,8 +245,61 @@ async function main(): Promise<void> {
           console.log(`  ${badge} ${c.bold}${eng.name}${c.reset}${ver}${loc}`);
         }
         console.log(
-          `\n${c.dim}Available: ${report.summary.availableCount}/${report.summary.total} (external: ${report.summary.externalAvailableCount}, fallbackActive: ${report.summary.fallbackActive})${c.reset}`
+          `\n${c.dim}Primary: ${report.primaryEngine.toUpperCase()} | Available: ${report.summary.availableCount}/${report.summary.total} (external: ${report.summary.externalAvailableCount}, fallbackActive: ${report.summary.fallbackActive})${c.reset}`
         );
+      },
+      { json: jsonMode, outPath }
+    );
+    return;
+  }
+
+  if (cmd === "audit") {
+    const filePath = requireTarget(targetArg, cmd);
+    const provider = getFlag(args, "--provider");
+    const maxDecRaw = getFlag(args, "--max-decompile");
+    const maxDecompile = maxDecRaw ? Number.parseInt(maxDecRaw, 10) : undefined;
+    const bundle = await auditSample(filePath, {
+      provider,
+      maxDecompile: Number.isFinite(maxDecompile) ? maxDecompile : undefined,
+    });
+    await emitOutput(
+      bundle,
+      () => {
+        printBanner();
+        const sc = severityColor(bundle.verdict.severity);
+        const modeBadge =
+          bundle.verdict.verificationMode === "CODE_VERIFIED"
+            ? `${c.green}[CODE_VERIFIED]${c.reset}`
+            : `${c.yellow}[SURFACE_TRIAGE_ONLY]${c.reset}`;
+        console.log(`${c.bold}Sample:${c.reset}       ${bundle.sampleName} (${bundle.format})`);
+        console.log(`${c.bold}SHA-256:${c.reset}      ${bundle.hashes.sha256}`);
+        console.log(`${c.bold}Verification:${c.reset} ${modeBadge} ${c.dim}(REA: ${bundle.rea.available ? bundle.rea.provider ?? "ready" : "unavailable"}, decompiled=${bundle.rea.decompiledCount}/${bundle.rea.proceduresCount})${c.reset}`);
+        if (bundle.rea.diagnostic && bundle.verdict.verificationMode !== "CODE_VERIFIED") {
+          console.log(`${c.bold}REA Note:${c.reset}     ${c.yellow}${bundle.rea.diagnostic}${c.reset}`);
+        }
+        if (bundle.rea.hint) {
+          console.log(`${c.bold}REA Hint:${c.reset}     ${c.dim}${bundle.rea.hint}${c.reset}`);
+        }
+        console.log(
+          `${c.bold}Verdict:${c.reset}      ${sc}${c.bold}${bundle.verdict.verdict.toUpperCase()}${c.reset} (${bundle.verdict.threatScore}/100, ${bundle.verdict.severity.toUpperCase()})`
+        );
+        console.log(`${c.bold}Family:${c.reset}       ${bundle.verdict.classification}`);
+        console.log(
+          `${c.bold}Counts:${c.reset}       Chains=${bundle.codeAnalysis?.chains?.length ?? 0} | IOCs=${bundle.iocs.totalCount} | AntiAnalysis=${bundle.antiAnalysis.totalDetected} | YARA=${bundle.yaraMatches.length} | MITRE=${bundle.mitre.techniques.length} | Sigma=${bundle.sigmaRules?.length ?? 0}`
+        );
+        if (bundle.codeAnalysis?.chains && bundle.codeAnalysis.chains.length > 0) {
+          console.log(`\n${c.bold}Verified Code Chains:${c.reset}`);
+          for (const ch of bundle.codeAnalysis.chains) {
+            console.log(`  ${severityColor(ch.severity)}• [${ch.id}] ${ch.title}${c.reset} (${ch.mitreId}) ${ch.functionName ? `@ ${ch.functionName}` : ""}`);
+          }
+        }
+        if (bundle.mitre.techniques.length > 0) {
+          console.log(`\n${c.bold}MITRE ATT&CK:${c.reset}`);
+          for (const t of bundle.mitre.techniques.slice(0, 8)) {
+            console.log(`  ${c.yellow}• ${t.id}${c.reset} ${t.name} (${t.tactic})`);
+          }
+        }
+        console.log(`\n${c.bold}Summary:${c.reset} ${bundle.verdict.summary}`);
       },
       { json: jsonMode, outPath }
     );

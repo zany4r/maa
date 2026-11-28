@@ -2,6 +2,7 @@ import type {
   AntiAnalysisReport,
   ArchiveInventory,
   CodeAnalysisResult,
+  CodeChainFinding,
   DeobfuscationResult,
   ElfMachoInfo,
   FileHashes,
@@ -13,6 +14,7 @@ import type {
   SampleFormat,
   Severity,
   StringExtractionResult,
+  VerdictVerificationMode,
   YaraMatch,
 } from "../types/index.js";
 
@@ -30,7 +32,21 @@ export interface VerdictInput {
   deobfuscation?: DeobfuscationResult;
   codeAnalysis?: CodeAnalysisResult;
   yaraMatches?: YaraMatch[];
+  verificationMode?: VerdictVerificationMode;
+  reaDiagnostic?: string;
+  reaProvider?: string;
+  reaEvidenceId?: string;
 }
+
+const COMPILED_BINARY_FORMATS = new Set<SampleFormat>([
+  "pe32",
+  "pe32+",
+  "elf32",
+  "elf64",
+  "macho32",
+  "macho64",
+  "macho_fat",
+]);
 
 function scoreToSeverity(score: number): Severity {
   if (score >= 80) return "critical";
@@ -47,9 +63,84 @@ function scoreToVerdict(score: number): MalwareVerdict["verdict"] {
   return "benign";
 }
 
+function resolveVerificationMode(input: VerdictInput): {
+  mode: VerdictVerificationMode;
+  reason: string;
+} {
+  const hasCodeInspection = Boolean(
+    input.codeAnalysis &&
+      (input.codeAnalysis.inspectedUnits === undefined ||
+        input.codeAnalysis.inspectedUnits > 0)
+  );
+  const hasScriptInspection = Boolean(input.deobfuscation);
+  const isCompiledBinary = Boolean(
+    input.pe?.isPe ||
+      (input.elfMacho && input.elfMacho.format !== "unknown") ||
+      (input.format && COMPILED_BINARY_FORMATS.has(input.format))
+  );
+
+  if (input.verificationMode === "SURFACE_TRIAGE_ONLY") {
+    return {
+      mode: "SURFACE_TRIAGE_ONLY",
+      reason:
+        input.reaDiagnostic ??
+        "Surface triage only: no decompiled code was verified; verdict is capped below malicious.",
+    };
+  }
+
+  if (input.verificationMode === "CODE_VERIFIED") {
+    if (hasCodeInspection || hasScriptInspection) {
+      const provider =
+        input.reaProvider ?? input.codeAnalysis?.sourceProvider ?? "code-analyzer";
+      const units = input.codeAnalysis?.inspectedUnits ?? 1;
+      const chains = input.codeAnalysis?.chains?.length ?? 0;
+      return {
+        mode: "CODE_VERIFIED",
+        reason: hasCodeInspection
+          ? `Verified via decompiled/inspected code (${provider}, ${units} unit(s), ${chains} code chain(s)).`
+          : "Verified via script deobfuscation and inspection.",
+      };
+    }
+    return {
+      mode: "SURFACE_TRIAGE_ONLY",
+      reason:
+        "CODE_VERIFIED was requested without codeAnalysis or deobfuscation evidence; downgraded to SURFACE_TRIAGE_ONLY.",
+    };
+  }
+
+  if (isCompiledBinary && !hasCodeInspection) {
+    return {
+      mode: "SURFACE_TRIAGE_ONLY",
+      reason:
+        input.reaDiagnostic ??
+        "Compiled binary evaluated via shallow static triage only (no REA decompilation); verdict capped at suspicious.",
+    };
+  }
+
+  if (hasCodeInspection || hasScriptInspection) {
+    const provider =
+      input.reaProvider ?? input.codeAnalysis?.sourceProvider ?? "code-analyzer";
+    const units = input.codeAnalysis?.inspectedUnits ?? 1;
+    const chains = input.codeAnalysis?.chains?.length ?? 0;
+    return {
+      mode: "CODE_VERIFIED",
+      reason: hasCodeInspection
+        ? `Verified via decompiled/inspected code (${provider}, ${units} unit(s), ${chains} code chain(s)).`
+        : "Verified via script deobfuscation and inspection.",
+    };
+  }
+
+  return {
+    mode: "SURFACE_TRIAGE_ONLY",
+    reason:
+      "No decompiled code or script inspection provided; verdict capped at surface triage.",
+  };
+}
+
 /**
  * Aggregate all static, IOC, anti-analysis, MITRE, deobfuscation, code-analysis,
- * and YARA findings into a unified MalwareVerdict with Observed/Inferred/Unknown separation.
+ * and YARA findings into a unified MalwareVerdict with Observed/Inferred/Unknown separation
+ * and strict "No Blind Verdict" enforcement.
  */
 export function generateVerdict(input: VerdictInput): MalwareVerdict {
   const observedFacts: string[] = [];
@@ -192,11 +283,32 @@ export function generateVerdict(input: VerdictInput): MalwareVerdict {
     }
   }
 
+  const codeChains: CodeChainFinding[] = input.codeAnalysis?.chains ?? [];
+
   if (input.codeAnalysis && input.codeAnalysis.findings.length > 0) {
-    score += Math.round(input.codeAnalysis.riskScore * 0.4);
+    score += Math.round(input.codeAnalysis.riskScore * 0.45);
     observedFacts.push(
-      `Code analysis identified ${input.codeAnalysis.findings.length} malicious routine(s): ${input.codeAnalysis.capabilities.join(", ")}.`
+      `Code analysis identified ${input.codeAnalysis.findings.length} routine(s): ${input.codeAnalysis.capabilities.join(", ")}.`
     );
+  }
+
+  if (codeChains.length > 0) {
+    score += Math.min(40, codeChains.length * 25);
+    for (const chain of codeChains) {
+      const anchor = [
+        chain.provider ? `provider=${chain.provider}` : null,
+        chain.functionName ? `fn=${chain.functionName}` : null,
+        chain.module ? `mod=${chain.module}` : null,
+        chain.address ? `addr=${chain.address}` : null,
+        chain.line !== undefined ? `line=${chain.line}` : null,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      observedFacts.push(
+        `Verified code chain [${chain.id}] ${chain.title} (${chain.mitreId}${anchor ? `; ${anchor}` : ""}): ${chain.snippet}`
+      );
+      topIndicators.push(`${chain.id}:${chain.chainType}`);
+    }
   }
 
   const yaraMatches = input.yaraMatches ?? [];
@@ -221,13 +333,34 @@ export function generateVerdict(input: VerdictInput): MalwareVerdict {
     );
   }
 
+  const { mode: verificationMode, reason: verificationReason } =
+    resolveVerificationMode(input);
+
+  let threatScore = Math.min(100, score);
+  let verdict = scoreToVerdict(threatScore);
+
+  if (verificationMode === "SURFACE_TRIAGE_ONLY") {
+    // Enforce "No Blind Verdict": never confirm likely_malicious/malicious from surface triage alone.
+    threatScore = Math.min(39, threatScore);
+    if (verdict === "malicious" || verdict === "likely_malicious") {
+      verdict = "suspicious";
+    }
+    unknownGaps.push(
+      "No-Blind-Verdict policy: compiled binary was not decompiled/code-verified. Reverse engineering via REA (`maa audit <file>` with IDA Pro, Ghidra, Hopper, or Rizin) is required before confirming malware."
+    );
+    if (input.reaDiagnostic) {
+      unknownGaps.push(`REA diagnostic: ${input.reaDiagnostic}`);
+    }
+    recommendedActions.push(
+      "Run `maa audit <file>` (or decompile via REA with IDA Pro / Ghidra / Hopper / Rizin) to inspect actual function code before confirming maliciousness."
+    );
+  }
+
+  const severity = scoreToSeverity(threatScore);
+
   unknownGaps.push(
     "Static analysis cannot observe runtime C2 server responses, dynamic payloads fetched at execution time, or encrypted configuration decrypted only in memory."
   );
-
-  const threatScore = Math.min(100, score);
-  const severity = scoreToSeverity(threatScore);
-  const verdict = scoreToVerdict(threatScore);
 
   if (verdict === "malicious" || verdict === "likely_malicious") {
     recommendedActions.push(
@@ -247,14 +380,18 @@ export function generateVerdict(input: VerdictInput): MalwareVerdict {
   }
 
   const sampleLabel = input.sampleName ?? "unknown_sample";
-  const summary = `Sample "${sampleLabel}" (${input.format ?? "unknown"}) scored ${threatScore}/100 (${severity.toUpperCase()}, verdict: ${verdict}, classification: ${classification}).`;
+  const summary = `Sample "${sampleLabel}" (${input.format ?? "unknown"}) scored ${threatScore}/100 (${severity.toUpperCase()}, verdict: ${verdict}, mode: ${verificationMode}, classification: ${classification}).`;
 
   const markdownReport = [
     `# Malware Analysis Report: ${sampleLabel}`,
     "",
     `- **Verdict:** \`${verdict.toUpperCase()}\``,
+    `- **Verification Mode:** \`${verificationMode}\` — ${verificationReason}`,
     `- **Threat Score:** **${threatScore}/100** (${severity.toUpperCase()})`,
     `- **Classification:** **${classification}**`,
+    ...(input.reaEvidenceId
+      ? [`- **REA Evidence ID:** \`${input.reaEvidenceId}\``]
+      : []),
     ...(input.hashes
       ? [
           `- **SHA-256:** \`${input.hashes.sha256}\``,
@@ -268,6 +405,16 @@ export function generateVerdict(input: VerdictInput): MalwareVerdict {
       ? observedFacts.map((f) => `- ${f}`)
       : ["- None recorded."]),
     "",
+    ...(codeChains.length > 0
+      ? [
+          "## Verified Malicious Code Chains",
+          ...codeChains.map(
+            (c) =>
+              `- **${c.id} — ${c.title}** (${c.mitreId}, ${c.severity.toUpperCase()}): \`${c.snippet}\``
+          ),
+          "",
+        ]
+      : []),
     "## Inferred Assessments",
     ...(inferredAssessments.length > 0
       ? inferredAssessments.map((a) => `- ${a}`)
@@ -305,5 +452,10 @@ export function generateVerdict(input: VerdictInput): MalwareVerdict {
     yaraMatches: yaraMatches.map((y) => y.ruleName),
     recommendedActions,
     markdownReport,
+    verificationMode,
+    verificationReason,
+    codeChains,
   };
 }
+
+export const computeVerdict = generateVerdict;

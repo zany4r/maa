@@ -407,6 +407,45 @@ export interface CodeFinding {
   snippet: string;
   description: string;
   mitreId?: string;
+  provider?: string;
+  functionName?: string;
+  module?: string;
+  address?: string;
+}
+
+export type CodeChainType =
+  | "process_injection"
+  | "ransomware_encryption"
+  | "infostealer_exfil"
+  | "c2_beacon_dispatch"
+  | "persistence_evasion"
+  | (string & {});
+
+export interface CodeChainStep {
+  role: string;
+  apiOrPattern: string;
+  line?: number;
+  address?: string;
+  snippet: string;
+  functionName?: string;
+  module?: string;
+  provider?: string;
+}
+
+export interface CodeChainFinding {
+  id: string;
+  chainType: CodeChainType;
+  title: string;
+  severity: Severity;
+  mitreId: string;
+  description: string;
+  steps: CodeChainStep[];
+  provider?: string;
+  functionName?: string;
+  module?: string;
+  address?: string;
+  line?: number;
+  snippet: string;
 }
 
 export interface CodeAnalysisResult {
@@ -415,6 +454,9 @@ export interface CodeAnalysisResult {
   capabilities: string[];
   suspiciousCalls: string[];
   riskScore: number;
+  chains?: CodeChainFinding[];
+  sourceProvider?: string;
+  inspectedUnits?: number;
 }
 
 export interface YaraMatchedString {
@@ -448,6 +490,8 @@ export interface SigmaRule {
   yaml: string;
 }
 
+export type VerdictVerificationMode = "CODE_VERIFIED" | "SURFACE_TRIAGE_ONLY";
+
 export interface MalwareVerdict {
   threatScore: number;
   severity: Severity;
@@ -462,6 +506,58 @@ export interface MalwareVerdict {
   yaraMatches: string[];
   recommendedActions: string[];
   markdownReport: string;
+  verificationMode?: VerdictVerificationMode;
+  verificationReason?: string;
+  codeChains?: CodeChainFinding[];
+}
+
+export interface ReaProviderStatus {
+  id: string;
+  name?: string;
+  available: boolean;
+  ready?: boolean;
+  version?: string;
+  capabilities?: string[];
+  notes?: string;
+}
+
+export interface ReaEvidenceV2<T = Record<string, unknown>> {
+  evidence_id: string;
+  normalized_result: T;
+  raw_result: unknown | null;
+  analysis_profile: unknown | null;
+}
+
+export interface ReaInvokeOptions {
+  provider?: string;
+  timeoutMs?: number;
+  binPath?: string;
+}
+
+export interface ReaStatusResult {
+  available: boolean;
+  command?: string;
+  viaNpx?: boolean;
+  nodeVersion?: string;
+  nodeSupported?: boolean;
+  providers: ReaProviderStatus[];
+  capabilities?: unknown;
+  doctor?: unknown;
+  error?: string;
+  hint?: string;
+}
+
+export interface ReaBridgeResult<T = Record<string, unknown>> {
+  available: boolean;
+  command: string;
+  args: string[];
+  provider?: string;
+  evidence?: ReaEvidenceV2<T>;
+  rawStdout?: string;
+  rawStderr?: string;
+  exitCode?: number | null;
+  error?: string;
+  hint?: string;
 }
 
 export interface EngineStatus {
@@ -472,4 +568,6 @@ export interface EngineStatus {
   version?: string;
   capabilities: string[];
   notes?: string;
+  hint?: string;
+  providers?: ReaProviderStatus[];
 }

@@ -5,14 +5,28 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { detectAntiAnalysis } from "../analysis/antiAnalysis.js";
-import { analyzeDecompiledCode } from "../analysis/codeAnalyzer.js";
+import { analyzeDecompiledCode, analyzeReaCodeArtifacts } from "../analysis/codeAnalyzer.js";
 import { deobfuscateScript } from "../analysis/deobfuscator.js";
 import { extractIocs } from "../analysis/iocExtractor.js";
 import { mapMitreAttack } from "../analysis/mitreMapper.js";
 import { generateSigmaRules } from "../analysis/sigmaGenerator.js";
-import { generateVerdict } from "../analysis/verdictEngine.js";
+import { computeVerdict, generateVerdict } from "../analysis/verdictEngine.js";
 import { generateYaraRule, scanWithYara } from "../analysis/yaraEngine.js";
-import { discoverEngines, invokeYaraCli } from "../bridges/engineManager.js";
+import {
+  discoverEngines,
+  discoverEnginesWithRea,
+  invokeYaraCli,
+} from "../bridges/engineManager.js";
+import {
+  analyzeJavaScriptAppWithRea,
+  analyzeWithRea,
+  decompileWithRea,
+  inspectArtifactWithRea,
+  inspectManagedWithRea,
+  inspectWithRea,
+  listProceduresWithRea,
+  xrefsWithRea,
+} from "../bridges/reaBridge.js";
 import { inspectArchiveAndScript } from "../engines/static/archiveAndScript.js";
 import { parseElfMacho } from "../engines/static/elfMachoParser.js";
 import { isPeBuffer, parsePe } from "../engines/static/peParser.js";
@@ -21,15 +35,19 @@ import { EvidenceLedger, hashBuffer } from "../evidence/ledger.js";
 import type {
   AntiAnalysisReport,
   ArchiveInventory,
+  CodeAnalysisResult,
   ElfMachoInfo,
   FileHashes,
   IocBundle,
   MalwareVerdict,
   MitreMapping,
   PeInfo,
+  ReaBridgeResult,
   SampleFormat,
   Severity,
+  SigmaRule,
   StringExtractionResult,
+  VerdictVerificationMode,
   YaraMatch,
 } from "../types/index.js";
 
@@ -191,6 +209,299 @@ export function triageBuffer(buffer: Buffer, sampleName: string): TriageBundle {
   };
 }
 
+export interface AuditSampleOptions {
+  provider?: string;
+  maxDecompile?: number;
+  includeYara?: boolean;
+  includeSigma?: boolean;
+  ledger?: EvidenceLedger;
+  sessionId?: string;
+  parentEvidenceId?: string;
+}
+
+export interface AuditBundle {
+  sampleName: string;
+  filePath: string;
+  format: SampleFormat;
+  hashes: FileHashes;
+  pe?: PeInfo;
+  elfMacho?: ElfMachoInfo;
+  archive?: ArchiveInventory;
+  iocs: IocBundle;
+  antiAnalysis: AntiAnalysisReport;
+  mitre: MitreMapping;
+  yaraMatches: YaraMatch[];
+  rea: {
+    available: boolean;
+    provider?: string;
+    evidenceIds: string[];
+    proceduresCount: number;
+    decompiledCount: number;
+    diagnostic?: string;
+    hint?: string;
+  };
+  codeAnalysis?: CodeAnalysisResult;
+  verdict: MalwareVerdict;
+  yaraRule?: string;
+  sigmaRules?: SigmaRule[];
+}
+
+const COMPILED_BINARY_FORMATS = new Set<SampleFormat>([
+  "pe32",
+  "pe32+",
+  "elf32",
+  "elf64",
+  "macho32",
+  "macho64",
+  "macho_fat",
+]);
+
+const SUSPICIOUS_PROC_RE =
+  /inject|hollow|crypt|decrypt|encrypt|ransom|beacon|c2|http|socket|connect|send|recv|steal|cred|lsass|token|persist|regset|shell|exec|alloc|protect|syscal|amsi|etw|hook|keylog|clip|dump|main|entry|start/i;
+
+function extractProcedureNames(normalized: unknown): string[] {
+  if (!normalized || typeof normalized !== "object") return [];
+  const obj = normalized as Record<string, unknown>;
+  const candidates =
+    (Array.isArray(obj.procedures) ? obj.procedures : undefined) ??
+    (Array.isArray(obj.functions) ? obj.functions : undefined) ??
+    (Array.isArray(obj.items) ? obj.items : undefined) ??
+    [];
+
+  const names: string[] = [];
+  for (const item of candidates) {
+    if (typeof item === "string" && item.trim()) {
+      names.push(item.trim());
+    } else if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      const label =
+        (typeof rec.name === "string" && rec.name.trim()) ||
+        (typeof rec.address === "string" && rec.address.trim()) ||
+        (typeof rec.id === "string" && rec.id.trim());
+      if (label) names.push(label);
+    }
+  }
+  return Array.from(new Set(names));
+}
+
+function selectProceduresToDecompile(names: string[], maxCount: number): string[] {
+  if (names.length === 0 || maxCount <= 0) return [];
+  const suspicious = names.filter((n) => SUSPICIOUS_PROC_RE.test(n));
+  const rest = names.filter((n) => !SUSPICIOUS_PROC_RE.test(n) && !n.startsWith("__imp_"));
+  return [...suspicious, ...rest].slice(0, maxCount);
+}
+
+function recordReaIfActive(
+  opts: AuditSampleOptions | undefined,
+  reaRes: ReaBridgeResult,
+  summary: string
+): void {
+  if (!opts?.ledger || !opts.sessionId || !reaRes.evidence) return;
+  opts.ledger.ingestReaEvidence({
+    sample_id: opts.sessionId,
+    parent_evidence_id: opts.parentEvidenceId ?? null,
+    rea_evidence: reaRes.evidence,
+    provider: reaRes.provider ?? opts.provider,
+    summary,
+  });
+}
+
+export async function auditSample(
+  filePath: string,
+  opts: AuditSampleOptions = {}
+): Promise<AuditBundle> {
+  const abs = path.resolve(filePath);
+  const buffer = await fs.readFile(abs);
+  const sampleName = path.basename(abs);
+  const base = triageBuffer(buffer, sampleName);
+
+  const maxDecompile = Math.max(0, Math.min(opts.maxDecompile ?? 5, 20));
+  const ext = path.extname(abs).toLowerCase();
+  const isJsApp =
+    base.format === "javascript" ||
+    base.format === "asar" ||
+    ext === ".asar" ||
+    base.archive?.format === "asar";
+
+  const reaArtifacts: unknown[] = [];
+  const evidenceIds: string[] = [];
+  let reaAvailable = false;
+  let reaProvider = opts.provider;
+  let reaDiagnostic: string | undefined;
+  let reaHint: string | undefined;
+  let proceduresCount = 0;
+  let decompiledCount = 0;
+
+  const primaryRea = isJsApp
+    ? await analyzeJavaScriptAppWithRea(abs, { provider: opts.provider })
+    : await analyzeWithRea(abs, { provider: opts.provider });
+
+  if (primaryRea.available && primaryRea.evidence) {
+    reaAvailable = true;
+    reaProvider = primaryRea.provider ?? reaProvider;
+    evidenceIds.push(primaryRea.evidence.evidence_id);
+    reaArtifacts.push(primaryRea.evidence);
+    recordReaIfActive(opts, primaryRea, `REA primary analysis (${reaProvider ?? "auto"})`);
+  } else {
+    reaDiagnostic = primaryRea.error ?? "REA analysis did not return Evidence v2 output.";
+    reaHint = primaryRea.hint;
+  }
+
+  if (COMPILED_BINARY_FORMATS.has(base.format) && reaAvailable && maxDecompile > 0) {
+    const procRes = await listProceduresWithRea(abs, { provider: reaProvider });
+    if (procRes.available && procRes.evidence) {
+      evidenceIds.push(procRes.evidence.evidence_id);
+      reaArtifacts.push(procRes.evidence);
+      recordReaIfActive(opts, procRes, "REA procedure enumeration");
+
+      const procNames = extractProcedureNames(procRes.evidence.normalized_result);
+      proceduresCount = procNames.length;
+      const targets = selectProceduresToDecompile(procNames, maxDecompile);
+
+      for (const proc of targets) {
+        const decRes = await decompileWithRea(abs, proc, { provider: reaProvider });
+        if (decRes.available && decRes.evidence) {
+          decompiledCount++;
+          evidenceIds.push(decRes.evidence.evidence_id);
+          reaArtifacts.push(decRes.evidence);
+          recordReaIfActive(opts, decRes, `REA decompile ${proc}`);
+        }
+      }
+    }
+  }
+
+  let codeAnalysis: CodeAnalysisResult | undefined;
+  if (reaArtifacts.length > 0) {
+    codeAnalysis = analyzeReaCodeArtifacts(reaArtifacts, { provider: reaProvider });
+  } else if (
+    base.format === "powershell" ||
+    base.format === "batch" ||
+    base.format === "javascript" ||
+    base.format === "vba" ||
+    base.format === "python" ||
+    base.format === "c_cpp" ||
+    base.format === "csharp" ||
+    base.format === "go" ||
+    base.format === "rust"
+  ) {
+    codeAnalysis = analyzeDecompiledCode(buffer.toString("utf8"), {
+      languageHint: base.format,
+      provider: "builtin-script",
+      module: sampleName,
+    });
+  }
+
+  const hasVerifiedCode =
+    Boolean(codeAnalysis) &&
+    ((codeAnalysis?.inspectedUnits ?? 0) > 0 ||
+      (codeAnalysis?.findings.length ?? 0) > 0 ||
+      (codeAnalysis?.chains?.length ?? 0) > 0);
+
+  const verificationMode: VerdictVerificationMode = hasVerifiedCode
+    ? "CODE_VERIFIED"
+    : "SURFACE_TRIAGE_ONLY";
+
+  if (!hasVerifiedCode && !reaDiagnostic) {
+    reaDiagnostic = reaAvailable
+      ? "REA ran but returned no decompiled code units for this target."
+      : "REA is unavailable; verdict is restricted to SURFACE_TRIAGE_ONLY.";
+  }
+
+  const verdict = computeVerdict({
+    sampleName: base.sampleName,
+    format: base.format,
+    hashes: base.hashes,
+    pe: base.pe,
+    elfMacho: base.elfMacho,
+    strings: base.strings,
+    archive: base.archive,
+    iocs: base.iocs,
+    antiAnalysis: base.antiAnalysis,
+    mitre: base.mitre,
+    yaraMatches: base.yaraMatches,
+    codeAnalysis,
+    verificationMode,
+    reaDiagnostic: reaHint ? `${reaDiagnostic ?? ""} ${reaHint}`.trim() : reaDiagnostic,
+    reaProvider,
+    reaEvidenceId: evidenceIds[0],
+  });
+
+  if (opts.ledger && opts.sessionId && opts.parentEvidenceId !== undefined) {
+    opts.ledger.recordEvidence({
+      sample_id: opts.sessionId,
+      parent_evidence_id: opts.parentEvidenceId,
+      kind: "verdict",
+      epistemic_tier: "inferred",
+      source: "deep_malware_audit",
+      summary: `[${verdict.verificationMode ?? verificationMode}] ${verdict.verdict.toUpperCase()} (${verdict.threatScore}/100, ${verdict.classification})`,
+      confidence: verdict.threatScore / 100,
+      observed: {
+        verificationMode: verdict.verificationMode ?? verificationMode,
+        reaAvailable,
+        reaProvider,
+        reaEvidenceIds: evidenceIds,
+        decompiledCount,
+        codeChainsCount: codeAnalysis?.chains?.length ?? 0,
+      },
+      inferred: {
+        verdict: verdict.verdict,
+        classification: verdict.classification,
+        threatScore: verdict.threatScore,
+      },
+      unknown: verdict.unknownGaps,
+    });
+  }
+
+  const includeYara = opts.includeYara ?? true;
+  const includeSigma = opts.includeSigma ?? true;
+
+  const yaraRule = includeYara
+    ? generateYaraRule({
+        ruleName: `MAA_${sampleName.replace(/[^A-Za-z0-9_]/g, "_")}`,
+        severity: verdict.severity,
+        strings: base.strings.strings.map((s) => s.value).slice(0, 12),
+        iocs: base.iocs,
+        hashes: base.hashes,
+      })
+    : undefined;
+
+  const sigmaRules = includeSigma
+    ? generateSigmaRules({
+        title: `MAA - ${sampleName}`,
+        iocs: base.iocs,
+        mitre: base.mitre,
+        antiAnalysis: base.antiAnalysis,
+      })
+    : undefined;
+
+  return {
+    sampleName: base.sampleName,
+    filePath: abs,
+    format: base.format,
+    hashes: base.hashes,
+    pe: base.pe,
+    elfMacho: base.elfMacho,
+    archive: base.archive,
+    iocs: base.iocs,
+    antiAnalysis: base.antiAnalysis,
+    mitre: base.mitre,
+    yaraMatches: base.yaraMatches,
+    rea: {
+      available: reaAvailable,
+      provider: reaProvider,
+      evidenceIds,
+      proceduresCount,
+      decompiledCount,
+      diagnostic: reaDiagnostic,
+      hint: reaHint,
+    },
+    codeAnalysis,
+    verdict,
+    yaraRule,
+    sigmaRules,
+  };
+}
+
 function jsonContent(data: unknown) {
   return {
     content: [
@@ -240,13 +551,36 @@ export function createMcpServer(): McpServer {
     throw new Error("Either sessionId or filePath must be provided.");
   }
 
+  async function resolveSamplePath(opts: {
+    sessionId?: string;
+    filePath?: string;
+  }): Promise<{ filePath: string; sampleName: string; sessionId?: string; parentEvidenceId?: string }> {
+    if (opts.sessionId) {
+      const session = ledger.getSession(opts.sessionId);
+      if (!session) {
+        throw new Error(`Sample session not found: ${opts.sessionId}`);
+      }
+      return {
+        filePath: session.sample_path,
+        sampleName: session.sample_name,
+        sessionId: session.session_id,
+        parentEvidenceId: session.root_evidence_id,
+      };
+    }
+    if (opts.filePath) {
+      const abs = path.resolve(opts.filePath);
+      return { filePath: abs, sampleName: path.basename(abs) };
+    }
+    throw new Error("Either sessionId or filePath must be provided.");
+  }
+
   // 1. maa_engines_status
   server.tool(
     "maa_engines_status",
-    "Discover installed reverse-engineering & malware analysis engines (Ghidra Headless, IDA Pro, JADX, Rizin/radare2, YARA CLI, FLOSS, Detect-It-Easy diec, Java) alongside MAA's Built-in Universal Engine.",
+    "Discover REA (morluto/rea) primary RE engine status, active RE providers (IDA Pro, Ghidra, Hopper, Rizin, JavaScript/Electron, .NET, APK), Node/setup hints, and MAA's Built-in Universal Engine + external tools.",
     {},
     async () => {
-      return jsonContent(discoverEngines());
+      return jsonContent(await discoverEnginesWithRea());
     }
   );
 
@@ -789,6 +1123,158 @@ export function createMcpServer(): McpServer {
         return jsonContent({ session, records, breakdown });
       }
       return jsonContent({ sessions: ledger.listSessions() });
+    }
+  );
+
+  // 18. deep_malware_audit
+  server.tool(
+    "deep_malware_audit",
+    "REA-first deep malware audit: runs REA reverse engineering (analyze / JS app / list-procedures + decompile suspicious procedures) -> feeds real code into analyzeReaCodeArtifacts -> computes CODE_VERIFIED (or SURFACE_TRIAGE_ONLY with explicit REA diagnostic) verdict -> outputs Verdict, Code Chains, IOCs, MITRE, YARA, and Sigma.",
+    {
+      sessionId: z.string().optional().describe("Existing sample session ID."),
+      filePath: z.string().optional().describe("Path to sample file if no sessionId is provided."),
+      provider: z.string().optional().describe("Optional REA provider (e.g. idapro, ghidra, hopper, rizin, js)."),
+      maxDecompile: z.number().int().min(0).max(20).optional().describe("Max suspicious procedures to decompile via REA (default: 5)."),
+      includeYara: z.boolean().optional().describe("Include auto-generated YARA rule (default: true)."),
+      includeSigma: z.boolean().optional().describe("Include auto-generated Sigma rules (default: true)."),
+    },
+    async ({ sessionId, filePath, provider, maxDecompile, includeYara, includeSigma }) => {
+      const resolved = await resolveSamplePath({ sessionId, filePath });
+      const audit = await auditSample(resolved.filePath, {
+        provider,
+        maxDecompile,
+        includeYara,
+        includeSigma,
+        ledger: resolved.sessionId ? ledger : undefined,
+        sessionId: resolved.sessionId,
+        parentEvidenceId: resolved.parentEvidenceId,
+      });
+      return jsonContent(audit);
+    }
+  );
+
+  // 19. rea_list_procedures
+  server.tool(
+    "rea_list_procedures",
+    "Delegate to REA (`rea list-procedures`) to enumerate functions/procedures in a binary before decompiling or judging it.",
+    {
+      sessionId: z.string().optional().describe("Existing sample session ID."),
+      filePath: z.string().optional().describe("Path to binary file."),
+      provider: z.string().optional().describe("Optional REA provider (e.g. idapro, ghidra, hopper, rizin)."),
+    },
+    async ({ sessionId, filePath, provider }) => {
+      const resolved = await resolveSamplePath({ sessionId, filePath });
+      const res = await listProceduresWithRea(resolved.filePath, { provider });
+      if (resolved.sessionId && res.evidence) {
+        ledger.ingestReaEvidence({
+          sample_id: resolved.sessionId,
+          parent_evidence_id: resolved.parentEvidenceId ?? null,
+          rea_evidence: res.evidence,
+          provider: res.provider ?? provider,
+          summary: "REA list-procedures",
+        });
+      }
+      return jsonContent(res);
+    }
+  );
+
+  // 20. rea_decompile_function
+  server.tool(
+    "rea_decompile_function",
+    "Delegate to REA (`rea decompile`) to decompile a specific function/procedure/address and optionally run MAA's multi-step code-chain analyzer on the recovered code.",
+    {
+      procedure: z.string().describe("Procedure name or address to decompile (e.g. main, 0x401000)."),
+      sessionId: z.string().optional().describe("Existing sample session ID."),
+      filePath: z.string().optional().describe("Path to binary file."),
+      provider: z.string().optional().describe("Optional REA provider (e.g. idapro, ghidra, hopper, rizin)."),
+      analyzeCode: z.boolean().optional().describe("Run analyzeReaCodeArtifacts on decompiled output (default: true)."),
+    },
+    async ({ procedure, sessionId, filePath, provider, analyzeCode = true }) => {
+      const resolved = await resolveSamplePath({ sessionId, filePath });
+      const res = await decompileWithRea(resolved.filePath, procedure, { provider });
+      if (resolved.sessionId && res.evidence) {
+        ledger.ingestReaEvidence({
+          sample_id: resolved.sessionId,
+          parent_evidence_id: resolved.parentEvidenceId ?? null,
+          rea_evidence: res.evidence,
+          provider: res.provider ?? provider,
+          summary: `REA decompile ${procedure}`,
+        });
+      }
+      const codeAnalysis =
+        analyzeCode && res.available && res.evidence
+          ? analyzeReaCodeArtifacts(res.evidence, { provider: res.provider ?? provider })
+          : undefined;
+      return jsonContent({ rea: res, codeAnalysis });
+    }
+  );
+
+  // 21. rea_trace_xrefs
+  server.tool(
+    "rea_trace_xrefs",
+    "Delegate to REA (`rea xrefs`) to trace cross-references to/from an address or symbol in a binary.",
+    {
+      address: z.string().describe("Target address or symbol name to trace cross-references for."),
+      sessionId: z.string().optional().describe("Existing sample session ID."),
+      filePath: z.string().optional().describe("Path to binary file."),
+      provider: z.string().optional().describe("Optional REA provider (e.g. idapro, ghidra, hopper, rizin)."),
+    },
+    async ({ address, sessionId, filePath, provider }) => {
+      const resolved = await resolveSamplePath({ sessionId, filePath });
+      const res = await xrefsWithRea(resolved.filePath, address, { provider });
+      if (resolved.sessionId && res.evidence) {
+        ledger.ingestReaEvidence({
+          sample_id: resolved.sessionId,
+          parent_evidence_id: resolved.parentEvidenceId ?? null,
+          rea_evidence: res.evidence,
+          provider: res.provider ?? provider,
+          summary: `REA xrefs ${address}`,
+        });
+      }
+      return jsonContent(res);
+    }
+  );
+
+  // 22. rea_inspect_app
+  server.tool(
+    "rea_inspect_app",
+    "Delegate to REA to inspect JavaScript/Electron apps, packaged artifacts, or .NET managed assemblies (functions, IPC routes, modules) and run MAA code-chain analysis.",
+    {
+      sessionId: z.string().optional().describe("Existing sample session ID."),
+      filePath: z.string().optional().describe("Path to app, ASAR, .NET assembly, or artifact."),
+      kind: z.enum(["auto", "javascript", "artifact", "managed"]).optional().describe("Inspection mode (default: auto)."),
+      provider: z.string().optional().describe("Optional REA provider."),
+    },
+    async ({ sessionId, filePath, kind = "auto", provider }) => {
+      const resolved = await resolveSamplePath({ sessionId, filePath });
+      const ext = path.extname(resolved.filePath).toLowerCase();
+      let res: ReaBridgeResult;
+      if (kind === "javascript" || (kind === "auto" && (ext === ".asar" || ext === ".js" || ext === ".mjs" || ext === ".cjs"))) {
+        res = await analyzeJavaScriptAppWithRea(resolved.filePath, { provider });
+      } else if (kind === "managed") {
+        res = await inspectManagedWithRea(resolved.filePath, { provider, members: true });
+      } else if (kind === "artifact") {
+        res = await inspectArtifactWithRea(resolved.filePath, { provider });
+      } else {
+        res = await inspectWithRea(resolved.filePath, { provider });
+      }
+
+      if (resolved.sessionId && res.evidence) {
+        ledger.ingestReaEvidence({
+          sample_id: resolved.sessionId,
+          parent_evidence_id: resolved.parentEvidenceId ?? null,
+          rea_evidence: res.evidence,
+          provider: res.provider ?? provider,
+          summary: `REA inspect (${kind})`,
+        });
+      }
+
+      const codeAnalysis =
+        res.available && res.evidence
+          ? analyzeReaCodeArtifacts(res.evidence, { provider: res.provider ?? provider })
+          : undefined;
+
+      return jsonContent({ rea: res, codeAnalysis });
     }
   );
 
