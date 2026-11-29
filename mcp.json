@@ -1,8 +1,12 @@
 {
   "mcpServers": {
-    "malware-analysis-anything": {
+    "rea": {
       "command": "npx",
-      "args": ["-y", "malware-analysis-anything", "mcp"]
+      "args": [
+        "-y",
+        "rea-agents@6.10.1",
+        "mcp"
+      ]
     }
   }
 }

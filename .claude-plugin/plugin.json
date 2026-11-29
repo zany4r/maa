@@ -1,7 +1,32 @@
 {
   "name": "malware-analysis-anything",
-  "version": "1.0.0",
-  "description": "Autonomous static-first malware analysis, triage, IOC extraction, YARA/Sigma generation, multi-layer deobfuscation, and reverse-engineered code hunting MCP server and CLI.",
-  "skills": ["./skills/malware-analysis-anything"],
-  "mcpServers": "./mcp.json"
+  "version": "2.1.0",
+  "description": "Malware Analysis Anything (MAA) — RE-first malware analysis and reverse engineering MCP server (forked from morluto/rea).",
+  "author": {
+    "name": "zany4r",
+    "url": "https://github.com/zany4r"
+  },
+  "homepage": "https://github.com/zany4r/maa#readme",
+  "repository": "https://github.com/zany4r/maa",
+  "license": "MIT",
+  "keywords": [
+    "malware-analysis",
+    "reverse-engineering",
+    "binary-analysis",
+    "decompiler",
+    "yara",
+    "sigma",
+    "mcp-server"
+  ],
+  "skills": "./skills",
+  "mcpServers": {
+    "malware-analysis-anything": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/plugin-mcp-launcher.mjs",
+        "2.1.0"
+      ]
+    }
+  },
+  "icon": "./assets/rea-plugin.png"
 }

@@ -1,0 +1,43 @@
+{
+  "name": "malware-analysis-anything",
+  "version": "2.1.0",
+  "description": "Malware Analysis Anything (MAA) — RE-first malware analysis and reverse engineering MCP server (forked from morluto/rea).",
+  "author": {
+    "name": "zany4r",
+    "url": "https://github.com/zany4r"
+  },
+  "homepage": "https://github.com/zany4r/maa#readme",
+  "repository": "https://github.com/zany4r/maa",
+  "license": "MIT",
+  "keywords": [
+    "malware-analysis",
+    "reverse-engineering",
+    "binary-analysis",
+    "decompiler",
+    "yara",
+    "sigma",
+    "mcp-server"
+  ],
+  "skills": "./skills",
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "MAA",
+    "shortDescription": "RE-first malware analysis anything",
+    "longDescription": "Malware Analysis Anything (MAA) — forked from morluto/rea, unifying IDA Pro, Ghidra, Hopper, Rizin, Frida, JADX, Electron/JS, and .NET with malware decoding, deobfuscation, IOC, MITRE ATT&CK, YARA, and Sigma tools.",
+    "developerName": "zany4r",
+    "category": "Security",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/zany4r/maa#readme",
+    "defaultPrompt": [
+      "Use MAA to reverse engineer and decompile this binary before determining if it is malware.",
+      "Use MAA to deobfuscate this script, extract IOCs, and generate YARA and Sigma rules.",
+      "Use MAA to inspect this Electron ASAR or Android APK and produce a code-verified malware report."
+    ],
+    "composerIcon": "./assets/rea-plugin.png",
+    "logo": "./assets/rea-plugin.png"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "malware-analysis-anything",
+  "description": "RE-first malware analysis and reverse engineering with agents (forked from morluto/rea).",
+  "owner": {
+    "name": "zany4r",
+    "url": "https://github.com/zany4r"
+  },
+  "plugins": [
+    {
+      "name": "malware-analysis-anything",
+      "description": "RE-first malware analysis and reverse engineering with agents, unifying IDA Pro, Ghidra, Hopper, Rizin, Frida, JADX, Electron/JS, and .NET with malware decoding, deobfuscation, IOC, MITRE ATT&CK, YARA, and Sigma tools.",
+      "source": {
+        "source": "npm",
+        "package": "malware-analysis-anything",
+        "version": "2.1.0"
+      },
+      "category": "security"
+    }
+  ]
+}
