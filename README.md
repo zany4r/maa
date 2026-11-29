@@ -1,130 +1,116 @@
-<div align="center">
-
 # MAA: Malware Analysis Anything
 
-### RE-First Malware Analysis MCP & CLI — forked from [`morluto/rea`](https://github.com/morluto/rea)
+RE-first malware analysis MCP server and CLI, forked directly from [`morluto/rea`](https://github.com/morluto/rea).
 
-[![MIT license](https://img.shields.io/badge/license-MIT-f4c430?style=flat-square)](LICENSE)
-[![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20.0.0-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
-[![Supported platforms: macOS, Windows, and Linux](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-4493F8?style=flat-square)](docs/getting-started/installation.md)
+MAA inherits REA's reverse engineering backends (**IDA Pro**, **Ghidra**, **Hopper**, **Frida**, **Rizin**, **JADX**, **Electron/JavaScript**, **.NET**) and **Evidence v2** provenance, and adds 6 deterministic malware-analysis tools (`maa_decode_bytes`, `maa_deobfuscate_script`, `maa_extract_iocs`, `maa_build_yara`, `maa_build_sigma`, `maa_format_report`) so an analyst or AI agent reads actual decompiled code before writing detections.
 
-[Quick Start](#quick-start) · [RE-First Workflow](#re-first-malware-analysis-workflow) · [Malware Extensions](#malware-analysis-extensions) · [Supported Backends](#supported-reverse-engineering-backends) · [Attribution & License](#attribution--license)
+## What MAA Does and Does Not Do
 
-<code>npx -y malware-analysis-anything setup</code>
-
-<br /><br />
-
-<img src="docs/assets/demo.gif" alt="MAA RE-first malware analysis demo" width="900" />
-
-</div>
-
----
-
-> [!IMPORTANT]
-> **MAA (`malware-analysis-anything`) is cloned/forked directly from [`morluto/rea`](https://github.com/morluto/rea)** to inherit its full reverse engineering MCP engine — **IDA Pro**, **Ghidra**, **Hopper**, **Frida**, **Rizin**, **JADX**, **Electron/JavaScript**, **.NET**, and **Evidence v2** — rebranded and extended specifically for **malware analysis** (`maa_decode_bytes`, `maa_deobfuscate_script`, `maa_extract_iocs`, `maa_build_yara`, `maa_build_sigma`, `maa_format_report`).
-
-MAA pairs deep, code-verified reverse engineering with deterministic malware-analysis utilities so your AI agent inspects actual decompiled functions, XREFs, call graphs, and IPC/module boundaries **before** classifying a sample or emitting detections.
+- **Does:** Connects AI agents and terminal workflows to real disassemblers/decompilers, tracks `observed` / `inferred` / `unknown` evidence, decodes XOR/RC4/Base64/zlib payloads, unwraps obfuscated scripts, extracts/defangs IOCs, and emits syntax-checked YARA and Sigma rules.
+- **Does not:** Detonate binaries, run a dynamic sandbox, automatically unpack custom crypters (Themida, VMProtect, etc.), or guess "MALICIOUS" from import tables or entropy alone.
 
 ## Quick Start
 
-### 1. Connect your AI agent (MCP)
+Requires **Node.js >= 20.0.0**.
 
-With Node.js `>= 20.0.0` installed, run setup from a trusted directory:
+### Connect an MCP client
 
 ```bash
 npx -y malware-analysis-anything setup
 ```
 
-Select your agent client, review the plan, and restart your agent. Setup registers the `malware-analysis-anything` MCP server and installs the RE-first malware analysis skill (`skills/malware-analysis-anything/SKILL.md`).
+Registers `malware-analysis-anything` in your MCP client (Claude Desktop, Claude Code, Cursor, Windsurf, Antigravity, VS Code, etc.) and installs the RE-first skill (`skills/malware-analysis-anything/SKILL.md`).
 
-### 2. Use MAA from the terminal (CLI)
-
-Run `--help` to inspect all inherited REA reverse-engineering commands and MAA malware-analysis commands:
+### Terminal usage
 
 ```bash
+# List all inherited REA commands and MAA malware commands
 npx -y malware-analysis-anything --help
-```
 
-Or install globally for regular use as `maa` / `malware-analysis-anything`:
-
-```bash
-npm install --global malware-analysis-anything
-maa --help
-```
-
-Check available reverse engineering backends and readiness:
-
-```bash
+# Check local RE backends (IDA Pro, Ghidra, Hopper, Rizin, JADX, Frida)
 npx -y malware-analysis-anything doctor
+
+# Or install globally as `maa` / `malware-analysis-anything`
+npm install --global malware-analysis-anything
 ```
 
-## RE-First Malware Analysis Workflow
+## RE-First Malware Workflow
 
-MAA enforces **code-verified** malware analysis (never guessing from raw strings or import tables alone):
-
-1. **Check RE Backends** — Run `doctor` / `binary_session` to verify available providers (IDA Pro, Ghidra, Hopper, Rizin, Frida, JADX, Electron/JS, .NET).
-2. **Reverse Engineer First** — Use the full cloned REA MCP toolset (`open_binary`, `binary_overview`, `list_procedures`, `decompile`, `analyze_function`, `xrefs`, `trace_feature`, `analyze_javascript_application`, `inspect_android_package`, `inspect_managed_artifact`) to read real functions, XREFs, and control flow.
-3. **Decode & Deobfuscate** — Decrypt embedded configs/payloads (`maa_decode_bytes`) and unwrap multi-layer scripts (`maa_deobfuscate_script`).
-4. **Extract, Map & Detect** — From verified code behavior, extract and defang IOCs (`maa_extract_iocs`), build YARA rules (`maa_build_yara`), build Sigma YAML rules (`maa_build_sigma`), and emit a structured report (`maa_format_report`).
+1. **Check backends:** Run `doctor` (or `binary_session` in MCP) to see which RE providers are configured.
+2. **Inspect code first:** Use REA's tools (`open_binary`, `binary_overview`, `list_procedures`, `decompile`, `analyze_function`, `xrefs`, `trace_feature`, `analyze_javascript_application`, `inspect_android_package`, `inspect_managed_artifact`) to read actual functions, XREFs, and IPC/module boundaries.
+3. **Decode payloads:** Pass extracted byte buffers to `maa_decode_bytes` (`decode-bytes`) or obfuscated scripts to `maa_deobfuscate_script` (`deobf`).
+4. **Emit detections:** From code-verified behavior, extract IOCs (`maa_extract_iocs`), build YARA (`maa_build_yara`), build Sigma YAML (`maa_build_sigma`), and format a Markdown report (`maa_format_report`).
 
 ## Malware Analysis Extensions
 
-In addition to all cloned [`morluto/rea`](https://github.com/morluto/rea) MCP tools and CLI commands, MAA registers 6 malware-analysis MCP tools and matching CLI commands:
-
 | MCP Tool | CLI Command | Purpose |
 | :--- | :--- | :--- |
-| `maa_decode_bytes` | `decode-bytes` | XOR (single-byte, multi-byte, brute-force), RC4, Base64, hex, zlib/gzip/deflate payload & config decoding |
+| `maa_decode_bytes` | `decode-bytes` | Single/multi-byte XOR, XOR brute-force, RC4, Base64, hex, zlib/gzip/deflate decoding |
 | `maa_deobfuscate_script` | `deobf` | Multi-layer static deobfuscation for PowerShell, JavaScript, Batch, and VBA |
-| `maa_extract_iocs` | `extract-iocs` | Extract & optionally defang IPv4/IPv6, domains, URLs, webhooks, registry keys, mutexes, crypto wallets, and hashes |
-| `maa_build_yara` | `build-yara` | Generate and validate YARA rules from code-verified strings, hex patterns, IOCs, and MITRE ATT&CK IDs |
-| `maa_build_sigma` | `build-sigma` | Generate and validate Sigma YAML detection rules from verified network, command, and registry indicators |
-| `maa_format_report` | `format-report` | Emit a structured Markdown Malware Analysis Report tying together Evidence v2 records, MITRE ATT&CK, IOCs, and YARA/Sigma rules |
+| `maa_extract_iocs` | `extract-iocs` | Extract and optionally defang IPv4/IPv6, domains, URLs, webhooks, registry keys, mutexes, wallets, and hashes |
+| `maa_build_yara` | `build-yara` | Generate and validate YARA rules from code-verified strings, hex patterns, and MITRE IDs |
+| `maa_build_sigma` | `build-sigma` | Generate and validate Sigma YAML rules from verified network, command, and registry indicators |
+| `maa_format_report` | `format-report` | Format a Markdown Malware Analysis Report from Evidence v2 records, IOCs, MITRE IDs, and YARA/Sigma rules |
 
 ### CLI Examples
 
 ```bash
-# Single-byte XOR decode
+# Single-byte XOR decode (0x41 -> "hello")
 npx -y malware-analysis-anything decode-bytes 29242d2d2e --operation xor-single --key 0x41 --json
 
-# Deobfuscate a PowerShell or JavaScript payload
+# Deobfuscate a script file
 npx -y malware-analysis-anything deobf --file ./suspicious.ps1 --language powershell --json
 
-# Extract and defang IOCs from a decoded config or dump
+# Extract and defang IOCs from decoded text
 npx -y malware-analysis-anything extract-iocs --file ./decoded_strings.txt --defang --json
 
-# Build and validate a YARA rule
-npx -y malware-analysis-anything build-yara --rule-name Suspicious_Loader --strings "Global\\Mutex01,http://203.0.113.77/gate.php" --json
+# Build a YARA rule from verified artifacts
+npx -y malware-analysis-anything build-yara Suspicious_Loader --strings "Global\\Mutex01" --strings "http://203.0.113.77/gate.php" --json
 
-# Build and validate Sigma YAML rules
+# Build Sigma YAML rules from verified indicators
 npx -y malware-analysis-anything build-sigma --title "Suspicious Dropper" --domains "evil.example.net" --commands "powershell.exe -EncodedCommand" --json
+```
+
+Example Evidence v2 output on `C:\Windows\System32\hostname.exe` (`maa inspect-binary-hardening C:\Windows\System32\hostname.exe --json`):
+
+```json
+{
+  "evidence_id": "ev_01119892b6b9554be2f2c24dacdafc0274d8f7028221cc7a66a0fefe0adaae32",
+  "evidence_format": 2,
+  "subject": {
+    "identity": { "kind": "file", "sha256": "a90c3fb350a11c6f6a6efa9607987d924d1de65e09ca9faf2e0e0e00531ee335", "format": "pe", "architecture": "x86_64" },
+    "name": "hostname.exe"
+  },
+  "operation": "inspect_binary_hardening"
+}
 ```
 
 ## Supported Reverse Engineering Backends
 
-Inherited directly from [`morluto/rea`](https://github.com/morluto/rea):
+Inherited from [`morluto/rea`](https://github.com/morluto/rea):
 
-- **Native Binaries (PE, ELF, Mach-O, Firmware):** IDA Pro, Ghidra, Hopper, Rizin / Cutter, Frida
+- **Native (PE, ELF, Mach-O, Firmware):** IDA Pro, Ghidra, Hopper, Rizin / Cutter, Frida
 - **Android (APK / DEX):** JADX, Apktool, ADB
-- **JavaScript / Electron / Web Bundles:** Built-in AST & Electron IPC/preload analyzer (no external native engine required)
-- **.NET / Managed Assemblies:** Built-in managed metadata & IL inspector
-- **Evidence & Contracts:** Evidence v2 lineage (`docs/reference/mcp-contracts.md`, `docs/getting-started/cli.md`)
+- **JavaScript / Electron / Web Bundles:** Built-in AST and Electron IPC/preload analyzer (no external engine required)
+- **.NET / Managed Assemblies:** Built-in managed metadata and IL inspector
+- **Contracts:** Evidence v2 lineage (`docs/reference/mcp-contracts.md`, `docs/getting-started/cli.md`)
 
 ## Development & Testing
 
 ```bash
 npm run compile
-npx vitest run tests/boundary/cli/commandHelp.test.ts
+npx vitest run tests/boundary/malwareHelpers.test.ts tests/boundary/cli/commandHelp.test.ts
 ```
 
 ## Attribution & License
 
-MAA (`malware-analysis-anything`) is forked from [`morluto/rea`](https://github.com/morluto/rea) and licensed under the [MIT License](LICENSE):
+MAA (`malware-analysis-anything`) is forked from [`morluto/rea`](https://github.com/morluto/rea) under the [MIT License](LICENSE):
 
 - `Copyright (c) 2026 morluto` (original REA reverse-engineering engine)
 - `Copyright (c) 2026 zany4r` (MAA malware-analysis extensions)
 
-Third-party notices and external-tool terms remain in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Commercial reverse engineering tools (IDA Pro, Hopper, JEB, etc.) require your own valid licenses.
+Third-party notices and external-tool license terms are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Commercial tools (IDA Pro, Hopper, JEB, etc.) require your own valid licenses.
 
 ## Disclaimer
 
-See [DISCLAIMER.md](DISCLAIMER.md). MAA is intended strictly for lawful malware research, defensive security analysis, incident response, and education on samples and systems you are authorized to examine.
+See [DISCLAIMER.md](DISCLAIMER.md). Intended strictly for lawful malware research, defensive security analysis, incident response, and authorized testing.
