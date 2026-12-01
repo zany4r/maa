@@ -1,8 +1,8 @@
 # MAA: Malware Analysis Anything
 
-RE-first malware analysis MCP server and CLI, forked directly from [`morluto/rea`](https://github.com/morluto/rea).
+RE-first malware analysis MCP server and CLI (the reverse-engineering idea comes from [`morluto/rea`](https://github.com/morluto/rea)).
 
-MAA inherits REA's reverse engineering backends (**IDA Pro**, **Ghidra**, **Hopper**, **Frida**, **Rizin**, **JADX**, **Electron/JavaScript**, **.NET**) and **Evidence v2** provenance, and adds 6 deterministic malware-analysis tools (`maa_decode_bytes`, `maa_deobfuscate_script`, `maa_extract_iocs`, `maa_build_yara`, `maa_build_sigma`, `maa_format_report`) so an analyst or AI agent reads actual decompiled code before writing detections.
+MAA connects AI agents and terminal workflows to reverse engineering backends (**IDA Pro**, **Ghidra**, **Hopper**, **Frida**, **Rizin**, **JADX**, **ILSpy**, **x64dbg**, **Electron/JavaScript**, **.NET**) and **Evidence v2** provenance, and adds 15 deterministic malware-analysis tools (`maa_decode_bytes`, `maa_deobfuscate_script`, `maa_extract_iocs`, `maa_build_yara`, `maa_build_sigma`, `maa_format_report` with **Code-Verified Risk Score**, `maa_toolkit_catalog`, `maa_triage_file`, `maa_inspect_document`, `maa_run_external_tool`, `maa_ilspy_decompile`, `maa_x64dbg_control`, `maa_memory_forensics`, `maa_network_pcap`, `maa_dfir_hunt`) plus cross-platform toolkit installers (`scripts/install_toolkit.sh` & `scripts/install_toolkit.ps1`).
 
 ## What MAA Does and Does Not Do
 
@@ -87,7 +87,7 @@ Example Evidence v2 output on `C:\Windows\System32\hostname.exe` (`maa inspect-b
 
 ## Supported Reverse Engineering Backends
 
-Inherited from [`morluto/rea`](https://github.com/morluto/rea):
+Reverse engineering architecture inspired by [`morluto/rea`](https://github.com/morluto/rea):
 
 - **Native (PE, ELF, Mach-O, Firmware):** IDA Pro, Ghidra, Hopper, Rizin / Cutter, Frida
 - **Android (APK / DEX):** JADX, Apktool, ADB
@@ -104,7 +104,7 @@ npx vitest run tests/boundary/malwareHelpers.test.ts tests/boundary/cli/commandH
 
 ## Attribution & License
 
-MAA (`malware-analysis-anything`) is forked from [`morluto/rea`](https://github.com/morluto/rea) under the [MIT License](LICENSE):
+MAA (`malware-analysis-anything`) is licensed under the [MIT License](LICENSE), with the reverse-engineering idea and architecture inspired by [`morluto/rea`](https://github.com/morluto/rea):
 
 - `Copyright (c) 2026 morluto` (original REA reverse-engineering engine)
 - `Copyright (c) 2026 zany4r` (MAA malware-analysis extensions)
